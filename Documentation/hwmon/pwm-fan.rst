@@ -30,3 +30,7 @@ pwm1_enable	rw	keep enable mode, defines behaviour when pwm1=0
 			3 -> enable pwm; if pwm==0, disable pwm and regulator
 pwm1		rw	relative speed (0-255), 255=max. speed.
 =============== ======= =======================================================
+
+pwm1_sleep_charging (rw) is a fan speed (0-255) kept during suspend-to-idle
+while external power is present. With the default 0, the fan is stopped
+during suspend. It is ignored when pwm1_enable is 0.
