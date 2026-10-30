@@ -59,6 +59,7 @@ struct st7703 {
 	struct gpio_desc *reset_gpio;
 	struct regulator *vcc;
 	struct regulator *iovcc;
+	struct regulator *avee;
 
 	struct dentry *debugfs;
 	const struct st7703_panel_desc *desc;
@@ -810,6 +811,8 @@ static int st7703_unprepare(struct drm_panel *panel)
 	struct st7703 *ctx = panel_to_st7703(panel);
 
 	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
+	if (ctx->avee)
+		regulator_disable(ctx->avee);
 	regulator_disable(ctx->iovcc);
 	regulator_disable(ctx->vcc);
 
@@ -835,6 +838,16 @@ static int st7703_prepare(struct drm_panel *panel)
 		dev_err(ctx->dev, "Failed to enable vcc supply: %d\n", ret);
 		regulator_disable(ctx->iovcc);
 		return ret;
+	}
+
+	if (ctx->avee) {
+		ret = regulator_enable(ctx->avee);
+		if (ret < 0) {
+			dev_err(ctx->dev, "Failed to enable avee supply: %d\n", ret);
+			regulator_disable(ctx->vcc);
+			regulator_disable(ctx->iovcc);
+			return ret;
+		}
 	}
 
 	/* Give power supplies time to stabilize before deasserting reset. */
@@ -968,6 +981,19 @@ static int st7703_probe(struct mipi_dsi_device *dsi)
 	if (IS_ERR(ctx->iovcc))
 		return dev_err_probe(dev, PTR_ERR(ctx->iovcc),
 				     "Failed to request iovcc regulator\n");
+
+	/*
+	 * Panels whose positive rail comes from a dual-output regulator - the
+	 * AYANEO Pocket DS lower panel is fed by an SGM3804 - need the matching
+	 * negative rail brought up with it. Optional: no other panel here has one.
+	 */
+	ctx->avee = devm_regulator_get_optional(dev, "avee");
+	if (IS_ERR(ctx->avee)) {
+		if (PTR_ERR(ctx->avee) != -ENODEV)
+			return dev_err_probe(dev, PTR_ERR(ctx->avee),
+					     "Failed to request avee regulator\n");
+		ctx->avee = NULL;
+	}
 
 	ret = drm_of_get_panel_orientation(dsi->dev.of_node, &ctx->orientation);
 	if (ret < 0)
