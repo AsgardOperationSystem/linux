@@ -273,6 +273,48 @@ static int htr3212_probe(struct i2c_client *client)
 	return 0;
 }
 
+static int htr3212_suspend(struct device *dev)
+{
+	struct htr3212_priv *priv = dev_get_drvdata(dev);
+	int ret;
+
+	ret = htr3212_write(priv, HTR3212_SHUTDOWN, 0x00);
+	if (ret)
+		dev_err(dev, "Failed to shut down device on suspend (%pe)\n",
+			ERR_PTR(ret));
+
+	gpiod_set_value_cansleep(priv->sdb, 0);
+	regulator_disable(priv->vdd);
+
+	return 0;
+}
+
+static int htr3212_resume(struct device *dev)
+{
+	struct htr3212_priv *priv = dev_get_drvdata(dev);
+	int ret;
+
+	ret = regulator_enable(priv->vdd);
+	if (ret < 0) {
+		dev_err(dev, "Failed to enable regulator on resume (%pe)\n",
+			ERR_PTR(ret));
+		return ret;
+	}
+
+	gpiod_set_value_cansleep(priv->sdb, 1);
+	usleep_range(10000, 11000);
+
+	ret = htr3212_init_regs(priv);
+	if (ret)
+		dev_err(dev, "Failed to reinitialize registers on resume (%pe)\n",
+			ERR_PTR(ret));
+
+	return ret;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(htr3212_pm_ops, htr3212_suspend,
+				htr3212_resume);
+
 static void htr3212_remove(struct i2c_client *client)
 {
 	struct htr3212_priv *priv = i2c_get_clientdata(client);
@@ -306,6 +348,7 @@ static struct i2c_driver htr3212_driver = {
 	.driver = {
 		.name	= "htr3212",
 		.of_match_table = of_htr3212_match,
+		.pm	= pm_sleep_ptr(&htr3212_pm_ops),
 	},
 	.probe		= htr3212_probe,
 	.remove		= htr3212_remove,
