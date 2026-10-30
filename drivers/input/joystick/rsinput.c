@@ -504,8 +504,30 @@ static size_t rsinput_rx(struct serdev_device *serdev, const u8 *data, size_t co
         return count;
     }
 
-    if (count > sizeof(drv->rx_buf)) {
-        dev_warn_ratelimited(&serdev->dev, "RX buffer overflow\n");
+    /*
+     * The client ops outlive an unbind, so on a rebind bytes can arrive
+     * after probe set drvdata but before the input device exists. Drop
+     * them; the MCU is re-initialised by probe anyway.
+     */
+    if (!READ_ONCE(drv->input))
+        return count;
+
+    /*
+     * After power-up the MCU free-runs at a high rate, and during resume the
+     * tty flush work can fall behind and hand us more than rx_buf holds in a
+     * single call. Dropping the whole chunk also dropped the version reply
+     * buried in it, so the resume handshake timed out. Parse it in slices
+     * instead; each slice fits rx_buf alongside a partial frame.
+     */
+    if (count > sizeof(drv->rx_buf) / 2) {
+        size_t off = 0;
+
+        while (off < count) {
+            size_t n = min(count - off, sizeof(drv->rx_buf) / 2);
+
+            rsinput_rx(serdev, data + off, n);
+            off += n;
+        }
         return count;
     }
 
