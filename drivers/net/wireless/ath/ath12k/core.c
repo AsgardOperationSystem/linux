@@ -172,11 +172,21 @@ EXPORT_SYMBOL(ath12k_core_suspend);
 
 int ath12k_core_suspend_late(struct ath12k_base *ab)
 {
+	struct ath12k *ar = ab->pdevs[0].ar;
 	int ret;
 
 	ret = ath12k_core_continue_suspend_resume(ab);
-	if (ret <= 0)
+	if (ret <= 0) {
+		/* Skipping the power down is only correct when wowlan is keeping
+		 * the firmware alive; otherwise the SoC sleeps with a running
+		 * chip that nothing will resynchronise on resume.
+		 */
+		if (!ret && !device_may_wakeup(ab->dev))
+			ath12k_warn(ab, "suspending with the device still up, hw state %d, no wowlan armed\n",
+				    (ar && ar->ah) ? ar->ah->state : -1);
+
 		return ret;
+	}
 
 	ath12k_acpi_stop(ab);
 
