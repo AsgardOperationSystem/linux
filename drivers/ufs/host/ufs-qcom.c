@@ -1459,7 +1459,9 @@ static int ufs_qcom_setup_clocks(struct ufs_hba *hba, bool on,
 				 enum ufs_notify_change_status status)
 {
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+	const struct ufs_qcom_drvdata *drvdata;
 	struct phy *phy;
+	bool keep_phy;
 	int err;
 
 	/*
@@ -1470,7 +1472,16 @@ static int ufs_qcom_setup_clocks(struct ufs_hba *hba, bool on,
 	if (!host)
 		return 0;
 
+	drvdata = of_device_get_match_data(hba->dev);
 	phy = host->generic_phy;
+
+	/*
+	 * no_phy_retention hosts can lose calibrated M-PHY state on phy_power_off().
+	 * Keep the PHY powered when the link is only parked in HIBERN8; true
+	 * LINK_OFF still powers the PHY off and recalibrates on resume.
+	 */
+	keep_phy = drvdata && drvdata->no_phy_retention &&
+		   ufs_qcom_is_link_hibern8(hba);
 
 	switch (status) {
 	case PRE_CHANGE:
@@ -1489,19 +1500,23 @@ static int ufs_qcom_setup_clocks(struct ufs_hba *hba, bool on,
 				ufs_qcom_dev_ref_clk_ctrl(host, false);
 			}
 
-			err = phy_power_off(phy);
-			if (err) {
-				dev_err(hba->dev, "phy power off failed, ret=%d\n", err);
-				return err;
+			if (!keep_phy) {
+				err = phy_power_off(phy);
+				if (err) {
+					dev_err(hba->dev, "phy power off failed, ret=%d\n", err);
+					return err;
+				}
 			}
 		}
 		break;
 	case POST_CHANGE:
 		if (on) {
-			err = phy_power_on(phy);
-			if (err) {
-				dev_err(hba->dev, "phy power on failed, ret = %d\n", err);
-				return err;
+			if (!keep_phy) {
+				err = phy_power_on(phy);
+				if (err) {
+					dev_err(hba->dev, "phy power on failed, ret = %d\n", err);
+					return err;
+				}
 			}
 
 			/* enable the device ref clock for HS mode*/
