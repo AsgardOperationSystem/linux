@@ -788,6 +788,9 @@ static int qcom_battmgr_set_charge_current(struct qcom_battmgr *battmgr, int ua)
 		return -EINVAL;
 
 	mutex_lock(&battmgr->lock);
+	/* Clamp to the firmware's maximum once it has been read. */
+	if (battmgr->info.charge_current_max)
+		ua = min_t(unsigned int, ua, battmgr->info.charge_current_max);
 	ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_SET,
 					    BATT_CHG_CTRL_LIM, ua);
 	mutex_unlock(&battmgr->lock);
@@ -1632,7 +1635,8 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 			battmgr->error = -ENODATA;
 			break;
 		}
-		battmgr->error = le32_to_cpu(resp->intval.result);
+		/* The firmware's result is not an errno: any nonzero is a failure. */
+		battmgr->error = le32_to_cpu(resp->intval.result) ? -EIO : 0;
 		break;
 	case BATTMGR_REQUEST_NOTIFICATION:
 	case BATTMGR_CHG_CTRL_LIMIT_EN:
