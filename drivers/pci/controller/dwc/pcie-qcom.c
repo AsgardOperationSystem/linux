@@ -2349,6 +2349,36 @@ err_pm_runtime_put:
 	return ret;
 }
 
+/*
+ * On platforms where the PCIe controller scales via OPP (use_pm_opp),
+ * the OPP's opp-peak-kBps values carry the only memory-path (DDR/LLCC)
+ * interconnect votes, including their RPMh sleep-set contribution.
+ * Instead of unconditionally dropping the OPP on suspend, honour an OPP
+ * marked with the generic "opp-suspend" property as the suspend floor so
+ * the sleep-set bandwidth votes survive the platform sleep state.  Fall
+ * back to dropping the OPP entirely when no suspend OPP is marked.
+ */
+static int qcom_pcie_set_suspend_opp(struct qcom_pcie *pcie)
+{
+	struct device *dev = pcie->pci->dev;
+	struct dev_pm_opp *opp;
+	unsigned long freq;
+	int ret;
+
+	freq = dev_pm_opp_get_suspend_opp_freq(dev);
+	if (!freq)
+		return dev_pm_opp_set_opp(dev, NULL);
+
+	opp = dev_pm_opp_find_freq_exact(dev, freq, true);
+	if (IS_ERR(opp))
+		return PTR_ERR(opp);
+
+	ret = dev_pm_opp_set_opp(dev, opp);
+	dev_pm_opp_put(opp);
+
+	return ret;
+}
+
 static int qcom_pcie_suspend_noirq(struct device *dev)
 {
 	struct qcom_pcie *pcie;
@@ -2372,7 +2402,7 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 			dev_err(dev, "Failed to disable CPU-PCIe interconnect path: %d\n", ret);
 
 		if (pcie->use_pm_opp)
-			dev_pm_opp_set_opp(pcie->pci->dev, NULL);
+			qcom_pcie_set_suspend_opp(pcie);
 	} else {
 		/*
 		 * Set minimum bandwidth required to keep data path
@@ -2401,7 +2431,7 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 					ret);
 
 			if (pcie->use_pm_opp)
-				dev_pm_opp_set_opp(pcie->pci->dev, NULL);
+				qcom_pcie_set_suspend_opp(pcie);
 		}
 	}
 	return ret;
