@@ -2120,7 +2120,7 @@ static int qcom_geni_serial_suspend(struct device *dev)
 
 	ret = uart_suspend_port(private_data->drv, uport);
 	if (ret)
-		return ret;
+		goto err_unmask;
 
 	/*
 	 * When no_console_suspend is set the console must remain active
@@ -2129,7 +2129,18 @@ static int qcom_geni_serial_suspend(struct device *dev)
 	if (!console_suspend_enabled && uart_console(uport))
 		return 0;
 
-	return pm_runtime_force_suspend(dev);
+	ret = pm_runtime_force_suspend(dev);
+	if (ret)
+		goto err_unmask;
+
+	return 0;
+
+err_unmask:
+	/* A failed suspend gets no resume call to unmask it. */
+	if (!uart_console(uport))
+		enable_irq(uport->irq);
+
+	return ret;
 }
 
 static int qcom_geni_serial_resume(struct device *dev)
