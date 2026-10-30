@@ -2555,7 +2555,12 @@ static u32 ufs_qcom_freq_to_gear_speed(struct ufs_hba *hba, unsigned long freq)
 		gear = UFS_HS_G5;
 		break;
 	case 300000000:
-		gear = UFS_HS_G4;
+		/* SM8550 supports HS-G5 at its maximum 300 MHz UniPro clock.
+		 * Keep the newer-controller 403 MHz mapping for other SoCs.
+		 */
+		gear = of_device_is_compatible(hba->dev->of_node,
+					      "qcom,sm8550-ufshc") ?
+			UFS_HS_G5 : UFS_HS_G4;
 		break;
 	case 201500000:
 		gear = UFS_HS_G3;
