@@ -11498,6 +11498,10 @@ void ufshcd_resume_complete(struct device *dev)
 {
 	struct ufs_hba *hba = dev_get_drvdata(dev);
 
+	if (hba->complete_clkgate_hold) {
+		hba->complete_clkgate_hold = false;
+		ufshcd_release(hba);
+	}
 	if (hba->complete_put) {
 		ufshcd_rpm_put(hba);
 		hba->complete_put = false;
@@ -11528,6 +11532,7 @@ static bool ufshcd_rpm_ok_for_spm(struct ufs_hba *hba)
 int __ufshcd_suspend_prepare(struct device *dev, bool rpm_ok_for_spm)
 {
 	struct ufs_hba *hba = dev_get_drvdata(dev);
+	bool rpm_ready_for_spm;
 	int ret;
 
 	/*
@@ -11539,17 +11544,28 @@ int __ufshcd_suspend_prepare(struct device *dev, bool rpm_ok_for_spm)
 	if (hba->ufs_device_wlun) {
 		/* Prevent runtime suspend */
 		ufshcd_rpm_get_noresume(hba);
+		rpm_ready_for_spm = rpm_ok_for_spm && ufshcd_rpm_ok_for_spm(hba);
 		/*
 		 * Check if already runtime suspended in same state as system
 		 * suspend would be.
 		 */
-		if (!rpm_ok_for_spm || !ufshcd_rpm_ok_for_spm(hba)) {
+		if (!rpm_ready_for_spm) {
 			/* RPM state is not ok for SPM, so runtime resume */
 			ret = ufshcd_rpm_resume(hba);
 			if (ret < 0 && ret != -EACCES) {
 				ufshcd_rpm_put(hba);
 				return ret;
 			}
+
+			/*
+			 * Serialize system PM against the asynchronous clock-gating
+			 * worker.  ufshcd_hold() cancels or drains a pending gate while
+			 * normal IRQ completion is still available.  Keeping this hold
+			 * until .complete prevents a new idle Hibern8 command from racing
+			 * any suspend or resume phase.
+			 */
+			ufshcd_hold(hba);
+			hba->complete_clkgate_hold = true;
 		}
 		hba->complete_put = true;
 	}

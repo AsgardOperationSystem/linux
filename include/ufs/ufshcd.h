@@ -1066,6 +1066,8 @@ enum ufshcd_mcq_opr {
  * @complete_put: whether or not to call ufshcd_rpm_put() from inside
  *	ufshcd_resume_complete()
  * @scsi_host_added: indicates that scsi_add_host() has been called
+ * @complete_clkgate_hold: whether ufshcd_resume_complete() must release
+ *	clock-gating hold acquired by ufshcd_suspend_prepare()
  * @mcq_sup: is mcq supported by UFSHC
  * @lsdb_sup: LSDBS capability
  * @mcq_enabled: is mcq ready to accept requests
@@ -1250,6 +1252,7 @@ struct ufs_hba {
 	unsigned int nr_hw_queues;
 	unsigned int nr_queues[HCTX_MAX_TYPES];
 	bool complete_put;
+	bool complete_clkgate_hold;
 	bool scsi_host_added;
 	bool mcq_sup;
 	bool lsdb_sup;
