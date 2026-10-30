@@ -357,6 +357,16 @@ static int ufs_qcom_enable_lane_clks(struct ufs_qcom_host *host)
 {
 	int err;
 
+	/*
+	 * Called from ufs_qcom_setup_clocks(on) when the link is in hibern8 and
+	 * again from ufs_qcom_resume(): enabling twice while the disable side
+	 * runs once leaks one reference to every UFS clock (the bulk set is all
+	 * of them) per runtime resume, so they never turn off again, keep XO
+	 * voted on and block SoC sleep (AOSS, CX collapse).
+	 */
+	if (host->is_lane_clks_enabled)
+		return 0;
+
 	err = clk_bulk_prepare_enable(host->num_clks, host->clks);
 	if (err)
 		return err;
