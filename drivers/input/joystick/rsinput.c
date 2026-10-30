@@ -6,8 +6,9 @@
  *
  */
 
-#include <linux/atomic.h>
 #include <linux/completion.h>
+#include <linux/delay.h>
+#include <linux/workqueue.h>
 #include <linux/errno.h>
 #include <linux/gpio/consumer.h>
 #include <linux/init.h>
@@ -20,6 +21,7 @@
 #include <linux/regulator/consumer.h>
 #include <linux/serdev.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/platform_device.h>
 #include <uapi/linux/sched/types.h>
 
@@ -132,23 +134,16 @@ module_param(axis_righty_antideadzone,int,0660);
  * firmware needs a variable amount of time to boot before it can parse
  * commands. Rather than blindly sleeping, we send a version request and wait
  * for the asynchronous version reply before sending the parameter command that
- * selects framed-report mode. Each attempt waits up to MCU_VERSION_ACK_TIMEOUT
- * for the reply; if the MCU is slow to boot or missed the request we redo the
- * reset/power/version sequence up to MCU_INIT_MAX_ATTEMPTS times.
+ * selects framed-report mode, and for that command's acknowledgement. Each
+ * reply is waited for up to MCU_ACK_TIMEOUT_MS; if one does not come we redo
+ * the power-cycle/version/params sequence up to MCU_INIT_MAX_ATTEMPTS times.
  */
-#define MCU_VERSION_ACK_TIMEOUT_MS  500
+#define MCU_ACK_TIMEOUT_MS          500
 #define MCU_INIT_MAX_ATTEMPTS       3
-/*
- * After the params command the MCU streams status frames at ~90/s even when idle.
- * An unlucky resume (a late version reply to a timed-out attempt arriving during
- * the retry, AYN Thor 2026-10-10) left it at ~1 frame/s: presses only seen once a
- * second, so held and auto-repeated. The stream is checked, and the whole init
- * redone, rather than trusting the params ack.
- */
-#define MCU_STREAM_SETTLE_MS        50
-#define MCU_STREAM_WINDOW_MS        100
-#define MCU_STREAM_MIN_FRAMES       3
-#define MCU_STREAM_MAX_ATTEMPTS     3
+
+/* A failed resume init is retried from a work this often, this many times. */
+#define MCU_RESUME_RETRY_MS         2000
+#define MCU_RESUME_MAX_RETRIES      5
 
 struct rsinput_driver {
     struct serdev_device *serdev;
@@ -166,16 +161,22 @@ struct rsinput_driver {
     uint8_t rx_buf[1024];
     size_t rx_len;
     uint8_t sequence_number;
-    struct completion version_ack;
+    struct completion ack;
     /*
-     * Flag marking the window during which a version reply should satisfy
-     * version_ack. It is written only from the single-threaded init path
-     * (probe/resume), published before the request is sent, and read from the
-     * serdev rx callback so that an unsolicited version frame arriving outside a
-     * handshake cannot falsely complete the wait.
+     * The CMD_COMMOD reply the init path is waiting for (DATA_COMMOD_VERSION or
+     * DATA_COMMOD_SET_PAR), 0 for none. Set by the init path (probe, resume
+     * work) before it sends the request; the rx callback completes ack only for
+     * that reply. ack_lock makes the check and the complete() one step against
+     * the init path rearming for its next request, so a late reply to one
+     * request cannot complete the next, and one outside a handshake completes
+     * nothing.
      */
-    bool version_ack_pending;
-    atomic_t status_frames;   /* CMD_STATUS frames received, for the stream check */
+    spinlock_t ack_lock;
+    uint8_t ack_pending;
+    struct delayed_work resume_work;
+    unsigned int resume_retries;
+    /* The UART is closed: a reopen for a retry failed (the work tries again). */
+    bool port_closed;
 };
 
 static bool rumble_enable = true;
@@ -229,28 +230,23 @@ static int rsinput_send_command(struct rsinput_driver *drv, uint8_t cmd, const u
 }
 
 /*
- * Drive the reset/enable GPIOs to power-cycle the MCU and bring it out of
- * reset. The fixed delays here only bound the GPIO/rail settling, not the MCU
- * firmware boot time -- readiness is established afterwards by the version
- * handshake, not by a blind sleep.
+ * Power-cycle the MCU: hold it off (enable low, in reset) for a moment, then
+ * bring it up. The AYN boards have no reset line, so dropping enable is what
+ * actually resets a wedged MCU on a retry. The fixed delay only bounds the
+ * GPIO/rail settling, not the MCU firmware boot time -- readiness is
+ * established afterwards by the version handshake, not by a blind sleep.
  */
 static void rsinput_power_on_mcu(struct rsinput_driver *drv) {
     if (drv->boot_gpio)
         gpiod_set_value_cansleep(drv->boot_gpio, 0);
 
+    if (drv->enable_gpio)
+        gpiod_set_value_cansleep(drv->enable_gpio, 0);
+
     if (drv->reset_gpio)
         gpiod_set_value_cansleep(drv->reset_gpio, 0);
 
     msleep(100);
-
-    /*
-     * Drop any partial frame left from before the MCU lost power, so the
-     * first reply after power-on is not parsed as the tail of a stale
-     * frame. Only ever zeroed here, and rsinput_rx() bounds every access
-     * by the buffer size, so racing a late callback costs at most one
-     * frame, which the header resync recovers.
-     */
-    drv->rx_len = 0;
 
     if (drv->enable_gpio)
         gpiod_set_value_cansleep(drv->enable_gpio, 1);
@@ -259,7 +255,48 @@ static void rsinput_power_on_mcu(struct rsinput_driver *drv) {
         gpiod_set_value_cansleep(drv->reset_gpio, 1);
 }
 
-static int rsinput_init_once(struct rsinput_driver *drv) {
+static void rsinput_set_ack_pending(struct rsinput_driver *drv, uint8_t sub) {
+    unsigned long flags;
+
+    spin_lock_irqsave(&drv->ack_lock, flags);
+    reinit_completion(&drv->ack);
+    drv->ack_pending = sub;
+    spin_unlock_irqrestore(&drv->ack_lock, flags);
+}
+
+/* From the rx callback: sub is a reply the MCU sent. */
+static void rsinput_ack(struct rsinput_driver *drv, uint8_t sub) {
+    unsigned long flags;
+
+    spin_lock_irqsave(&drv->ack_lock, flags);
+    if (drv->ack_pending == sub)
+        complete(&drv->ack);
+    spin_unlock_irqrestore(&drv->ack_lock, flags);
+}
+
+/*
+ * Send a CMD_COMMOD request and wait for the MCU's reply to it. The window is
+ * armed before the write so a fast reply landing between the write and the
+ * wait is not missed. The MCU does not echo the request's sequence byte, so
+ * any reply of the awaited kind inside the window counts.
+ */
+static int rsinput_request(struct rsinput_driver *drv, const uint8_t *data, size_t len) {
+    int error;
+
+    rsinput_set_ack_pending(drv, data[0]);
+
+    error = rsinput_send_command(drv, CMD_COMMOD, data, len);
+    if (error >= 0 && error < len + MCU_PKT_SIZE_MIN)
+        error = -EIO;
+    if (error >= 0 &&
+        !wait_for_completion_timeout(&drv->ack, msecs_to_jiffies(MCU_ACK_TIMEOUT_MS)))
+        error = -ETIMEDOUT;
+
+    rsinput_set_ack_pending(drv, 0);
+    return error < 0 ? error : 0;
+}
+
+static int rsinput_init_commands(struct rsinput_driver *drv) {
     static const uint8_t version_request[] = {DATA_COMMOD_VERSION};
     static const uint8_t mcu_params[] = {
         DATA_COMMOD_SET_PAR,
@@ -267,117 +304,50 @@ static int rsinput_init_once(struct rsinput_driver *drv) {
         0x00, 0x00, 0x00, 0x28,
         0x00, 0x00, 0x00, 0x07
     };
-    unsigned long timeout = msecs_to_jiffies(MCU_VERSION_ACK_TIMEOUT_MS);
     int attempt;
-    int error;
+    int error = 0;
 
     /*
      * The MCU's post-power boot time varies. Power it up, ask for its version,
-     * and only proceed to the parameter command (which selects framed-report
-     * mode) once *this attempt's* version reply has actually arrived. If the
-     * reply does not come in time the MCU may still be booting or may have
-     * missed the request, so power-cycle and try again. Without this handshake
-     * a blind sleep can lose the params command on an unlucky boot, leaving the
-     * MCU in its default free-running stream and overflowing the RX buffer.
-     *
-     * version_ack_pending marks the window in which a version reply counts as
-     * the ack. The MCU answers a version request once and quickly (well within
-     * the wait), and an attempt only retries when the MCU is genuinely
-     * unresponsive -- in which case there is no reply to be stale -- so any
-     * version reply seen while the window is open proves the MCU is up, which is
-     * exactly the readiness we need before sending params. We therefore accept
-     * any in-window reply rather than matching its sequence byte: the MCU does
-     * not echo the request's sequence in its version reply, so a seq match would
-     * reject every valid reply.
+     * and only send the parameter command (which selects framed-report mode)
+     * once the version reply has arrived; then wait for the parameters to be
+     * acknowledged too. A params command lost on an unlucky boot leaves the MCU
+     * in its default free-running stream with no usable reports, so either
+     * reply missing means power-cycle and start over. A status report counts
+     * as the params' acknowledgement too: the reports are what the params are
+     * for, so once one arrives the pad works, whatever an MCU firmware that
+     * does not ack them would have answered.
      */
     for (attempt = 1; attempt <= MCU_INIT_MAX_ATTEMPTS; attempt++) {
         rsinput_power_on_mcu(drv);
 
-        /*
-         * Arm the ack window before sending the request so a fast reply that
-         * lands between the write and the wait is not missed:
-         *  1. reinit_completion() clears any leftover completion from an
-         *     earlier attempt or a stray complete().
-         *  2. Mark the window open so the rx callback knows a version reply is
-         *     now expected.
-         *  3. Order the store ahead of the write (and thus ahead of any reply
-         *     the rx callback could observe) with smp_wmb(); the rx callback
-         *     pairs this with smp_rmb() before reading the flag.
-         * The MCU cannot emit a reply until it has received the request, which
-         * is strictly after the write below, so the open window is always
-         * visible by the time a reply can exist.
-         */
-        reinit_completion(&drv->version_ack);
-        drv->version_ack_pending = true;
-        smp_wmb();
-
-        error = rsinput_send_command(drv, CMD_COMMOD, version_request,
-                                     sizeof(version_request));
-        if (error < 0) {
-            drv->version_ack_pending = false;
-            dev_err(&drv->serdev->dev,
-                    "Failed to request MCU version: %d\n", error);
-            return error;
-        }
-
-        if (wait_for_completion_timeout(&drv->version_ack, timeout)) {
-            drv->version_ack_pending = false;
-            break;
-        }
-
-        /* Close the window so a now-stale reply is rejected before the retry. */
-        drv->version_ack_pending = false;
-        dev_warn(&drv->serdev->dev,
-                 "MCU version handshake timed out (attempt %d/%d)\n",
-                 attempt, MCU_INIT_MAX_ATTEMPTS);
-    }
-
-    if (attempt > MCU_INIT_MAX_ATTEMPTS) {
-        dev_err(&drv->serdev->dev,
-                "MCU did not acknowledge version request; not sending params\n");
-        return -ETIMEDOUT;
-    }
-
-    error = rsinput_send_command(drv, CMD_COMMOD, mcu_params, sizeof(mcu_params));
-    if (error < 0) {
-        dev_err(&drv->serdev->dev, "Failed to set MCU parameters: %d\n", error);
-        return error;
-    }
-
-    return 0;
-}
-
-/*
- * Bring the MCU up and confirm it is streaming status frames; redo the whole
- * power-on, handshake and params sequence when the stream stays (nearly) silent.
- */
-static int rsinput_init_commands(struct rsinput_driver *drv) {
-    int attempt, frames = 0, error = 0;
-
-    for (attempt = 1; attempt <= MCU_STREAM_MAX_ATTEMPTS; attempt++) {
-        error = rsinput_init_once(drv);
-        if (error < 0)
-            return error;
-        msleep(MCU_STREAM_SETTLE_MS);
-        atomic_set(&drv->status_frames, 0);
-        msleep(MCU_STREAM_WINDOW_MS);
-        frames = atomic_read(&drv->status_frames);
-        if (frames >= MCU_STREAM_MIN_FRAMES)
+        error = rsinput_request(drv, version_request, sizeof(version_request));
+        if (!error)
+            error = rsinput_request(drv, mcu_params, sizeof(mcu_params));
+        if (!error)
             return 0;
-        dev_warn(&drv->serdev->dev,
-                 "MCU status stream stalled (%d frames in %d ms), reinitialising (attempt %d/%d)\n",
-                 frames, MCU_STREAM_WINDOW_MS, attempt, MCU_STREAM_MAX_ATTEMPTS);
+
+        dev_warn(&drv->serdev->dev, "MCU init attempt %d/%d failed: %d\n",
+                 attempt, MCU_INIT_MAX_ATTEMPTS, error);
     }
-    /* Keep the device: a later resume can still recover it. */
-    dev_err(&drv->serdev->dev, "MCU status stream still stalled after %d attempts\n",
-            MCU_STREAM_MAX_ATTEMPTS);
-    return 0;
+
+    dev_err(&drv->serdev->dev, "MCU init failed: %d\n", error);
+    return error;
 }
 
 static void handle_cmd_commod(struct rsinput_driver *drv, const uint8_t *data, size_t payload_length) {
-    switch (data[FRAME_POS_DATA_1]) {
+    uint8_t sub;
+
+    /* Without a payload, the byte after the length is the checksum. */
+    if (payload_length < 1) {
+        dev_warn_ratelimited(&drv->serdev->dev, "Empty CMD_COMMOD frame\n");
+        return;
+    }
+    sub = data[FRAME_POS_DATA_1];
+
+    switch (sub) {
         case DATA_COMMOD_VERSION:
-            if (payload_length >= 1) {
+            {
                 char mcu_version[MCU_VERSION_MAX_LEN] = {0};
                 size_t version_length = payload_length;
                 if (version_length > MCU_VERSION_MAX_LEN - 1) {
@@ -386,82 +356,79 @@ static void handle_cmd_commod(struct rsinput_driver *drv, const uint8_t *data, s
                 memcpy(mcu_version, &data[FRAME_POS_DATA_1], version_length);
                 mcu_version[version_length] = '\0';
                 dev_info(&drv->serdev->dev, "MCU Version: %s\n", mcu_version);
-            } else {
-                dev_err(&drv->serdev->dev, "Invalid MCU version response length\n");
-            }
-            /*
-             * Complete version_ack only if the init path currently has the ack
-             * window open. The MCU does not echo the request's sequence byte in
-             * its version reply, so we cannot match on it; instead the window
-             * guard alone rejects an unsolicited version frame that arrives
-             * outside a handshake. Any version reply seen while the window is
-             * open proves the MCU is up, which is exactly what the init path
-             * needs before sending params. smp_rmb() pairs with the smp_wmb() in
-             * rsinput_init_commands() so the pending flag is observed
-             * consistently. complete() is irq-safe, and a spurious extra
-             * completion is harmless because reinit_completion() resets the
-             * count before each request.
-             */
-            smp_rmb();
-            if (READ_ONCE(drv->version_ack_pending)) {
-                complete(&drv->version_ack);
-            } else {
-                dev_dbg(&drv->serdev->dev,
-                        "Ignoring unsolicited MCU version reply (seq 0x%02x)\n",
-                        data[FRAME_POS_SEQ]);
             }
             break;
         case DATA_COMMOD_SET_PAR:
             dev_info(&drv->serdev->dev, "MCU parameters set successfully\n");
             break;
         default:
-            dev_warn(&drv->serdev->dev, "Unhandled CMD_COMMOD sub-command: 0x%02x\n", data[FRAME_POS_DATA_1]);
-            break;
+            dev_warn(&drv->serdev->dev, "Unhandled CMD_COMMOD sub-command: 0x%02x\n", sub);
+            return;
     }
+
+    rsinput_ack(drv, sub);
+}
+
+static void rsinput_set_abs_ranges(struct input_dev *input) {
+    input_set_abs_params(input, ABS_X,
+        INT_SIGN(axis_leftx_min) * ( abs(axis_leftx_min) - axis_leftx_antideadzone ),
+        INT_SIGN(axis_leftx_max) * ( abs(axis_leftx_max) - axis_leftx_antideadzone ),
+        0, 0);
+    input_set_abs_params(input, ABS_Y,
+        INT_SIGN(axis_lefty_min) * ( abs(axis_lefty_min) - axis_lefty_antideadzone ),
+        INT_SIGN(axis_lefty_max) * ( abs(axis_lefty_max) - axis_lefty_antideadzone ),
+        0, 0);
+    input_set_abs_params(input, ABS_RX,
+        INT_SIGN(axis_rightx_min) * ( abs(axis_rightx_min) - axis_rightx_antideadzone ),
+        INT_SIGN(axis_rightx_max) * ( abs(axis_rightx_max) - axis_rightx_antideadzone ),
+        0, 0);
+    input_set_abs_params(input, ABS_RY,
+        INT_SIGN(axis_righty_min) * ( abs(axis_righty_min) - axis_righty_antideadzone ),
+        INT_SIGN(axis_righty_max) * ( abs(axis_righty_max) - axis_righty_antideadzone ),
+        0, 0);
+    input_set_abs_params(input, ABS_Z, 0, trigger_left_max - trigger_left_antideadzone, 0, 30);
+    input_set_abs_params(input, ABS_RZ, 0, trigger_right_max - trigger_right_antideadzone, 0, 30);
+}
+
+/* A trigger's travel from its rest reading, within the range reported for it. */
+static int rsinput_trigger(const uint8_t *raw, int max, int deadzone, int antideadzone) {
+    int value = max - (raw[0] | (raw[1] << 8));
+
+    if (value < deadzone)
+        return 0;
+    return clamp(value - antideadzone, 0, max - antideadzone);
 }
 
 static void handle_cmd_status(struct rsinput_driver *drv, const uint8_t *data, size_t payload_length) {
-    if (payload_length >= 6) {
-    static unsigned long prev_states;
-    unsigned long keys = data[FRAME_POS_DATA_1] | (data[FRAME_POS_DATA_2] << 8);
-    unsigned long current_states = keys, changes;
+    unsigned long keys;
     int i;
 
+    if (payload_length < 14) {
+        dev_warn_ratelimited(&drv->serdev->dev, "Invalid CMD_STATUS response length\n");
+        return;
+    }
+
+    /* A report: the params took (see init). */
+    rsinput_ack(drv, DATA_COMMOD_SET_PAR);
+
     if (update_params) {
-        input_set_abs_params(drv->input, ABS_X,
-            INT_SIGN(axis_leftx_min) * ( abs(axis_leftx_min) - axis_leftx_antideadzone ),
-            INT_SIGN(axis_leftx_max) * ( abs(axis_leftx_max) - axis_leftx_antideadzone ),
-            0, 0);
-        input_set_abs_params(drv->input, ABS_Y,
-            INT_SIGN(axis_lefty_min) * ( abs(axis_lefty_min) - axis_lefty_antideadzone ),
-            INT_SIGN(axis_lefty_max) * ( abs(axis_lefty_max) - axis_lefty_antideadzone ),
-             0, 0);
-        input_set_abs_params(drv->input, ABS_RX,
-            INT_SIGN(axis_rightx_min) * ( abs(axis_rightx_min) - axis_rightx_antideadzone ),
-            INT_SIGN(axis_rightx_max) * ( abs(axis_rightx_max) - axis_rightx_antideadzone ),
-            0, 0);
-        input_set_abs_params(drv->input, ABS_RY,
-            INT_SIGN(axis_righty_min) * ( abs(axis_righty_min) - axis_righty_antideadzone ),
-            INT_SIGN(axis_righty_max) * ( abs(axis_righty_max) - axis_righty_antideadzone ),
-             0, 0);
-        input_set_abs_params(drv->input, ABS_Z, 0, trigger_left_max - trigger_left_antideadzone, 0, 30);
-        input_set_abs_params(drv->input, ABS_RZ, 0, trigger_right_max - trigger_right_antideadzone, 0, 30);
+        rsinput_set_abs_ranges(drv->input);
         update_params = 0;
     }
 
-    bitmap_xor(&changes, &current_states, &prev_states, ARRAY_SIZE(keymap));
+    /*
+     * Every report holds the whole button state: report all of it, and let
+     * the input core pass on only the changes. No state of our own to go stale
+     * when the core releases the keys across suspend.
+     */
+    keys = data[FRAME_POS_DATA_1] | (data[FRAME_POS_DATA_2] << 8);
+    for (i = 0; i < ARRAY_SIZE(keymap); i++)
+        input_report_key(drv->input, keymap[i], keys & BIT(i));
 
-    for_each_set_bit(i, &changes, ARRAY_SIZE(keymap)) {
-        input_report_key(drv->input, keymap[i], (current_states & BIT(i)));
-    }
-
-    int16_t raw_trig_l = (data[FRAME_POS_DATA_3] | (data[FRAME_POS_DATA_4] << 8));
-    int16_t z = trigger_left_max - raw_trig_l;
-    z = ( z < trigger_left_deadzone ) ? 0 : z - trigger_left_antideadzone;
-
-    int16_t raw_trig_r = (data[FRAME_POS_DATA_5] | (data[FRAME_POS_DATA_6] << 8));
-    int16_t rz = trigger_right_max - raw_trig_r;
-    rz = ( rz < trigger_right_deadzone ) ? 0 : rz - trigger_right_antideadzone;
+    int z = rsinput_trigger(&data[FRAME_POS_DATA_3], trigger_left_max,
+                            trigger_left_deadzone, trigger_left_antideadzone);
+    int rz = rsinput_trigger(&data[FRAME_POS_DATA_5], trigger_right_max,
+                             trigger_right_deadzone, trigger_right_antideadzone);
 
     int16_t raw_x = -(int16_t)(data[FRAME_POS_DATA_7] | (data[FRAME_POS_DATA_8] << 8));
     int16_t x = raw_x + axis_leftx_center;
@@ -487,49 +454,20 @@ static void handle_cmd_status(struct rsinput_driver *drv, const uint8_t *data, s
     input_report_abs(drv->input, ABS_RY, drv->invert_ry ? ry * (-1) : ry);
 
     input_sync(drv->input);
-    prev_states = keys;
-
-    } else {
-        dev_warn(&drv->serdev->dev, "Invalid CMD_STATUS response length\n");
-    }
 }
 
-static void rsinput_process_data(struct rsinput_driver *drv, const uint8_t *data, size_t len) {
-    while (len >= MCU_PKT_SIZE_MIN) {
-        uint16_t payload_length = data[FRAME_POS_LEN_L] | (data[FRAME_POS_LEN_H] << 8);
-        size_t frame_length = MCU_PKT_SIZE_MIN + payload_length;
-
-        if (len < frame_length) {
-            return;
-        }
-
-        uint8_t received_checksum = data[frame_length - 1];
-        uint8_t computed_checksum = compute_checksum(data, frame_length);
-        if (computed_checksum != received_checksum) {
-            data += frame_length;
-            len -= frame_length;
-            continue;
-        }
-
-        switch (data[FRAME_POS_CMD]) {
-            case CMD_COMMOD:
-                handle_cmd_commod(drv, data, payload_length);
-                break;
-            case CMD_STATUS:
-                atomic_inc(&drv->status_frames);
-                handle_cmd_status(drv, data, payload_length);
-                break;
-            default:
-                dev_warn(&drv->serdev->dev, "Unhandled command: 0x%02X\n", data[FRAME_POS_CMD]);
-                break;
-        }
-
-        data += frame_length;
-        len -= frame_length;
-    }
-
-    if (len > 0) {
-        dev_warn(&drv->serdev->dev, "Trailing bytes after processing: %zu\n", len);
+/* A whole frame whose header, length and checksum rsinput_rx() has checked. */
+static void rsinput_handle_frame(struct rsinput_driver *drv, const uint8_t *frame, size_t payload_length) {
+    switch (frame[FRAME_POS_CMD]) {
+        case CMD_COMMOD:
+            handle_cmd_commod(drv, frame, payload_length);
+            break;
+        case CMD_STATUS:
+            handle_cmd_status(drv, frame, payload_length);
+            break;
+        default:
+            dev_warn_ratelimited(&drv->serdev->dev, "Unhandled command: 0x%02X\n", frame[FRAME_POS_CMD]);
+            break;
     }
 }
 
@@ -547,18 +485,10 @@ static size_t rsinput_rx(struct serdev_device *serdev, const u8 *data, size_t co
     }
 
     /*
-     * The client ops outlive an unbind, so on a rebind bytes can arrive
-     * after probe set drvdata but before the input device exists. Drop
-     * them; the MCU is re-initialised by probe anyway.
-     */
-    if (!READ_ONCE(drv->input))
-        return count;
-
-    /*
-     * After power-up the MCU free-runs at a high rate, and during resume the
-     * tty flush work can fall behind and hand us more than rx_buf holds in a
-     * single call. Dropping the whole chunk also dropped the version reply
-     * buried in it, so the resume handshake timed out. Parse it in slices
+     * Asgard 1023: after power-up the MCU free-runs at a high rate, and during
+     * resume the tty flush work can fall behind and hand us more than rx_buf
+     * holds in a single call. Dropping the whole chunk also dropped the reply
+     * buried in it, so the init handshake timed out. Parse it in slices
      * instead; each slice fits rx_buf alongside a partial frame.
      */
     if (count > sizeof(drv->rx_buf) / 2) {
@@ -609,11 +539,18 @@ static size_t rsinput_rx(struct serdev_device *serdev, const u8 *data, size_t co
         if (avail < frame_length)
             break;
 
-        if (compute_checksum(frame, frame_length) == frame[frame_length - 1])
-            rsinput_process_data(drv, frame, frame_length);
-        else
+        /*
+         * A header match can be a false one inside other data; its length
+         * then spans real frames, so resync a byte later, not past it.
+         */
+        if (compute_checksum(frame, frame_length) != frame[frame_length - 1]) {
             dev_warn_ratelimited(&serdev->dev, "Checksum mismatch\n");
+            consumed++;
+            avail--;
+            continue;
+        }
 
+        rsinput_handle_frame(drv, frame, payload_length);
         consumed += frame_length;
         avail -= frame_length;
     }
@@ -640,34 +577,23 @@ static int rsinput_rumble_upload(struct input_dev *dev, struct ff_effect *effect
 	return qcom_spmi_haptics_global_upload(effect);
 }
 static int rsinput_rumble_play(struct input_dev *dev, int effect_id, int val) {
-	if (!rumble_enable)
+	/* A stop always goes through: rumble may have been disabled mid-effect. */
+	if (!rumble_enable && val)
 		return 0;
 
 	return qcom_spmi_haptics_global_playback(effect_id, val);
 }
 
-//Show and store for rumble_enable
-static ssize_t rumble_enable_show(struct device *dev, struct device_attribute *attr,
-				  char *buf)
+static void rsinput_vdd_disable(void *data)
 {
-	return sprintf(buf, "%d\n", rumble_enable);
+    struct rsinput_driver *drv = data;
+
+    /* Balanced against suspend, which may have dropped it already. */
+    if (!drv->vdd_off)
+        regulator_disable(drv->vdd);
 }
 
-static ssize_t rumble_enable_store(struct device *dev, struct device_attribute *attr,
-				   const char *buf, size_t count)
-{
-	int ret;
-	bool val;
-
-	ret = kstrtobool(buf, &val);
-	if (ret)
-		return ret;
-
-	rumble_enable = val;
-	return count;
-}
-
-static DEVICE_ATTR_RW(rumble_enable);
+static void rsinput_resume_work(struct work_struct *work);
 
 static int rsinput_probe(struct serdev_device *serdev) {
     struct rsinput_driver *drv;
@@ -681,7 +607,8 @@ static int rsinput_probe(struct serdev_device *serdev) {
     if (!drv)
     return -ENOMEM;
 
-    init_completion(&drv->version_ack);
+    init_completion(&drv->ack);
+    spin_lock_init(&drv->ack_lock);
 
     drv->invert_x = device_property_present(&serdev->dev, "invert-x");
     drv->invert_y = device_property_present(&serdev->dev, "invert-y");
@@ -729,41 +656,32 @@ static int rsinput_probe(struct serdev_device *serdev) {
         return error;
     }
 
+    error = devm_add_action_or_reset(&serdev->dev, rsinput_vdd_disable, drv);
+    if (error)
+        return error;
+
+    INIT_DELAYED_WORK(&drv->resume_work, rsinput_resume_work);
+
     drv->boot_gpio =
         devm_gpiod_get_optional(&serdev->dev, "boot", GPIOD_OUT_HIGH);
-    if (IS_ERR(drv->boot_gpio)) {
-        error = PTR_ERR(drv->boot_gpio);
-        dev_warn(&serdev->dev, "Unable to get boot gpio: %d\n", error);
-    }
+    if (IS_ERR(drv->boot_gpio))
+        return dev_err_probe(&serdev->dev, PTR_ERR(drv->boot_gpio),
+                             "Unable to get boot gpio\n");
 
     drv->enable_gpio =
         devm_gpiod_get_optional(&serdev->dev, "enable", GPIOD_OUT_HIGH);
-    if (IS_ERR(drv->enable_gpio)) {
-        error = PTR_ERR(drv->enable_gpio);
-        dev_warn(&serdev->dev, "Unable to get enable gpio: %d\n", error);
-    }
+    if (IS_ERR(drv->enable_gpio))
+        return dev_err_probe(&serdev->dev, PTR_ERR(drv->enable_gpio),
+                             "Unable to get enable gpio\n");
 
     drv->reset_gpio =
         devm_gpiod_get_optional(&serdev->dev, "reset", GPIOD_OUT_HIGH);
-    if (IS_ERR(drv->reset_gpio)) {
-        error = PTR_ERR(drv->reset_gpio);
-        dev_warn(&serdev->dev, "Unable to get reset gpio: %d\n", error);
-    }
-
-    error = serdev_device_open(serdev);
-    if (error)
-        return dev_err_probe(&serdev->dev, error, "Unable to open UART device\n");
+    if (IS_ERR(drv->reset_gpio))
+        return dev_err_probe(&serdev->dev, PTR_ERR(drv->reset_gpio),
+                             "Unable to get reset gpio\n");
 
     drv->serdev = serdev;
     drv->sequence_number = 0;
-
-    serdev_device_set_drvdata(serdev, drv);
-
-    error = serdev_device_set_baudrate(serdev, 115200);
-    if (error < 0)
-        return dev_err_probe(&serdev->dev, error, "Failed to set up host baud rate\n");
-
-    serdev_device_set_flow_control(serdev, false);
 
     drv->input = devm_input_allocate_device(&serdev->dev);
     if (!drv->input)
@@ -791,25 +709,7 @@ static int rsinput_probe(struct serdev_device *serdev) {
         input_set_capability(drv->input, EV_KEY, keymap[i]);
 
     __set_bit(EV_ABS, drv->input->evbit);
-    input_set_abs_params(drv->input, ABS_X,
-        INT_SIGN(axis_leftx_min) * ( abs(axis_leftx_min) - axis_leftx_antideadzone ),
-        INT_SIGN(axis_leftx_max) * ( abs(axis_leftx_max) - axis_leftx_antideadzone ),
-        0, 0);
-    input_set_abs_params(drv->input, ABS_Y,
-        INT_SIGN(axis_lefty_min) * ( abs(axis_lefty_min) - axis_lefty_antideadzone ),
-        INT_SIGN(axis_lefty_max) * ( abs(axis_lefty_max) - axis_lefty_antideadzone ),
-        0, 0);
-    input_set_abs_params(drv->input, ABS_RX,
-        INT_SIGN(axis_rightx_min) * ( abs(axis_rightx_min) - axis_rightx_antideadzone ),
-        INT_SIGN(axis_rightx_max) * ( abs(axis_rightx_max) - axis_rightx_antideadzone ),
-        0, 0);
-    input_set_abs_params(drv->input, ABS_RY,
-        INT_SIGN(axis_righty_min) * ( abs(axis_righty_min) - axis_righty_antideadzone ),
-        INT_SIGN(axis_righty_max) * ( abs(axis_righty_max) - axis_righty_antideadzone ),
-        0, 0);
-
-    input_set_abs_params(drv->input, ABS_Z, 0, trigger_left_max - trigger_left_antideadzone, 0, 30);
-    input_set_abs_params(drv->input, ABS_RZ, 0, trigger_right_max - trigger_right_antideadzone, 0, 30);
+    rsinput_set_abs_ranges(drv->input);
 
     input_set_capability(drv->input, EV_FF, FF_PERIODIC);
 
@@ -826,21 +726,42 @@ static int rsinput_probe(struct serdev_device *serdev) {
     if (error)
         return error;
 
+    /* Set up before opening: the MCU may already be sending. */
+    serdev_device_set_drvdata(serdev, drv);
     serdev_device_set_client_ops(serdev, &rsinput_rx_ops);
 
-    error = rsinput_init_commands(drv);
+    error = serdev_device_open(serdev);
+    if (error)
+        return dev_err_probe(&serdev->dev, error, "Unable to open UART device\n");
+
+    error = serdev_device_set_baudrate(serdev, 115200);
     if (error < 0) {
-        serdev_device_close(serdev);
-        return error;
+        dev_err_probe(&serdev->dev, error, "Failed to set up host baud rate\n");
+        goto err_close;
+    }
+
+    serdev_device_set_flow_control(serdev, false);
+
+    /* An MCU slow to come up gets the resume path's retries, not a dead pad. */
+    if (rsinput_init_commands(drv) < 0) {
+        drv->resume_retries = 0;
+        schedule_delayed_work(&drv->resume_work,
+                              msecs_to_jiffies(MCU_RESUME_RETRY_MS));
     }
 
     return 0;
+
+err_close:
+    serdev_device_close(serdev);
+    return error;
 }
 
 static void rsinput_remove(struct serdev_device *serdev) {
     struct rsinput_driver *drv = serdev_device_get_drvdata(serdev);
 
-    serdev_device_close(serdev);
+    cancel_delayed_work_sync(&drv->resume_work);
+    if (!drv->port_closed)
+        serdev_device_close(serdev);
     input_unregister_device(drv->input);
     if (drv->enable_gpio)
         gpiod_set_value_cansleep(drv->enable_gpio, 0);
@@ -848,14 +769,15 @@ static void rsinput_remove(struct serdev_device *serdev) {
     if (drv->reset_gpio)
         gpiod_set_value_cansleep(drv->reset_gpio, 0);
 
-    if (!drv->vdd_off)
-        regulator_disable(drv->vdd);
+    /* rsinput_vdd_disable() drops the supply. */
 }
 
 static int rsinput_suspend(struct device *dev)
 {
     struct rsinput_driver *drv = dev_get_drvdata(dev);
     int error;
+
+    cancel_delayed_work_sync(&drv->resume_work);
 
     /*
      * The MCU streams gamepad reports continuously over the UART. If it keeps
@@ -883,24 +805,90 @@ static int rsinput_suspend(struct device *dev)
         drv->vdd_off = true;
     }
 
+    /* Drop any partial frame from before the MCU went quiet. */
+    drv->rx_len = 0;
+
     return 0;
 }
 
-static int rsinput_resume(struct device *dev)
+static int rsinput_power_up(struct rsinput_driver *drv)
 {
-    struct rsinput_driver *drv = dev_get_drvdata(dev);
     int error;
 
     if (drv->vdd_off) {
         error = regulator_enable(drv->vdd);
         if (error) {
-            dev_err(dev, "Failed to enable MCU supply: %d\n", error);
+            dev_err(&drv->serdev->dev, "Failed to enable MCU supply: %d\n", error);
             return error;
         }
         drv->vdd_off = false;
     }
 
     return rsinput_init_commands(drv);
+}
+
+/*
+ * Close and reopen the UART, as probe opens it. On the Portal one resume in
+ * 14 left the MCU's replies unheard through every power-cycle (all 15 init
+ * attempts timed out, the line silent) while a driver rebind, which reopens
+ * the port, brought the pad straight back.
+ */
+static int rsinput_reopen_port(struct rsinput_driver *drv)
+{
+    struct serdev_device *serdev = drv->serdev;
+    int error;
+
+    if (!drv->port_closed)
+        serdev_device_close(serdev);
+    drv->port_closed = true;
+    drv->rx_len = 0;
+
+    error = serdev_device_open(serdev);
+    if (error) {
+        dev_err(&serdev->dev, "Unable to reopen UART device: %d\n", error);
+        return error;
+    }
+    drv->port_closed = false;
+
+    serdev_device_set_baudrate(serdev, 115200);
+    serdev_device_set_flow_control(serdev, false);
+    return 0;
+}
+
+static void rsinput_resume_work(struct work_struct *work)
+{
+    struct rsinput_driver *drv = container_of(to_delayed_work(work),
+                                              struct rsinput_driver, resume_work);
+    int error = 0;
+
+    /* A retry starts from a freshly opened UART, as probe does. */
+    if (drv->resume_retries || drv->port_closed)
+        error = rsinput_reopen_port(drv);
+    if (!error && !rsinput_power_up(drv))
+        return;
+
+    if (++drv->resume_retries < MCU_RESUME_MAX_RETRIES)
+        schedule_delayed_work(&drv->resume_work,
+                              msecs_to_jiffies(MCU_RESUME_RETRY_MS));
+    else
+        dev_err(&drv->serdev->dev, "MCU init failed, giving up\n");
+}
+
+static int rsinput_resume(struct device *dev)
+{
+    struct rsinput_driver *drv = dev_get_drvdata(dev);
+
+    drv->rx_len = 0;
+
+    /*
+     * Powering the MCU up takes 100 ms and its boot at the least: do it from
+     * the work, which retries a failure (a pad left dead until the next
+     * suspend is worse than a late one), instead of holding up resume.
+     */
+    drv->resume_retries = 0;
+    schedule_delayed_work(&drv->resume_work, 0);
+
+    return 0;
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(rsinput_pm_ops, rsinput_suspend, rsinput_resume);
