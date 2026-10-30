@@ -201,6 +201,17 @@ static int icna3520_init_sequence(struct panel_info *pinfo)
 
 	mipi_dsi_dcs_set_display_on_multi(&dsi_ctx);
 
+	/*
+	 * AYN "OLED Ultra Black" (enhance_color on): reduces colour shift and
+	 * mura at low brightness. Same DCS long writes Android sends at 60/120 Hz.
+	 */
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x9F, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xB7, 0x00, 0x11, 0x11, 0x00, 0x55,
+				     0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+				     0x55, 0x40, 0x40, 0x40, 0x15, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xB8, 0x00, 0x00, 0x02, 0x41, 0x17,
+				     0x02, 0x28, 0x17, 0x00);
+
 	return dsi_ctx.accum_err;
 }
 
