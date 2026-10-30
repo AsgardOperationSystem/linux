@@ -266,6 +266,11 @@ void pci_host_common_remove(struct platform_device *pdev)
 }
 EXPORT_SYMBOL_GPL(pci_host_common_remove);
 
+/* The root port is still in D0 at noirq suspend and would veto D3cold for its endpoints */
+static bool endpoint_d3cold = true;
+module_param(endpoint_d3cold, bool, 0644);
+MODULE_PARM_DESC(endpoint_d3cold, "Only PCIe endpoints may veto D3cold at system suspend");
+
 static int __pci_host_common_d3cold_possible(struct pci_dev *pdev,
 					     void *userdata)
 {
@@ -273,6 +278,17 @@ static int __pci_host_common_d3cold_possible(struct pci_dev *pdev,
 
 	if (!pdev->dev.driver && !pci_is_enabled(pdev))
 		return 0;
+
+	if (endpoint_d3cold) {
+		switch (pci_pcie_type(pdev)) {
+		case PCI_EXP_TYPE_ENDPOINT:
+		case PCI_EXP_TYPE_LEG_END:
+		case PCI_EXP_TYPE_RC_END:
+			break;
+		default:
+			return 0;
+		}
+	}
 
 	if (pdev->current_state != PCI_D3hot)
 		goto exit;
