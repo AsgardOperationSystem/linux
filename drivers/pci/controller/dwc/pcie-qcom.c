@@ -2396,6 +2396,15 @@ err_pm_runtime_put:
  * the sleep-set bandwidth votes survive the platform sleep state.  Fall
  * back to dropping the OPP entirely when no suspend OPP is marked.
  */
+/*
+ * Asgard sleep experiment: pcie_qcom.suspend_floor=0 drops the opp-suspend
+ * DDR/LLCC floor (0220/0221) back to NULL at suspend. Off by default since
+ * 2026-10-16 (9045 + 9047: CXSD/AOSD reached, wakes fine); =1 puts it back.
+ */
+static bool suspend_floor;
+module_param(suspend_floor, bool, 0644);
+MODULE_PARM_DESC(suspend_floor, "keep the opp-suspend DDR/LLCC vote in s2idle");
+
 static int qcom_pcie_set_suspend_opp(struct qcom_pcie *pcie)
 {
 	struct device *dev = pcie->pci->dev;
@@ -2404,7 +2413,7 @@ static int qcom_pcie_set_suspend_opp(struct qcom_pcie *pcie)
 	int ret;
 
 	freq = dev_pm_opp_get_suspend_opp_freq(dev);
-	if (!freq)
+	if (!freq || !suspend_floor)
 		return dev_pm_opp_set_opp(dev, NULL);
 
 	opp = dev_pm_opp_find_freq_exact(dev, freq, true);

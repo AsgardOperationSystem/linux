@@ -556,6 +556,42 @@ static const struct file_operations qmp_debugfs_fops = {
 	.write = qmp_debugfs_write,
 };
 
+/*
+ * Asgard sleep experiment: qcom_aoss.aosd=0 asks AOP to stop system sleep at
+ * CXSD (CX collapse + DDR low power) and never enter AOSD (XO shutdown).
+ * x1e-sleep found X1E resets only inside AOSD; this checks whether SM8550's
+ * reset-on-wake without a DDR floor is the same. Writable at runtime:
+ * /sys/module/qcom_aoss/parameters/aosd. ponytail: one global AOSS instance.
+ */
+static struct qmp *qmp_aosd_inst;
+static bool qmp_aosd = true;
+
+static int qmp_aosd_send(void)
+{
+	if (!qmp_aosd_inst)
+		return 0;
+	return qmp_send(qmp_aosd_inst, "{class: aoss_slp, res: sleep, val: %s}",
+			qmp_aosd ? "enable" : "disable");
+}
+
+static int qmp_aosd_set(const char *val, const struct kernel_param *kp)
+{
+	int ret = param_set_bool(val, kp);
+
+	if (ret)
+		return ret;
+	ret = qmp_aosd_send();
+	pr_info("qcom_aoss: AOSD %s (qmp_send %d)\n", qmp_aosd ? "allowed" : "blocked", ret);
+	return ret;
+}
+
+static const struct kernel_param_ops qmp_aosd_ops = {
+	.set = qmp_aosd_set,
+	.get = param_get_bool,
+};
+module_param_cb(aosd, &qmp_aosd_ops, &qmp_aosd, 0644);
+MODULE_PARM_DESC(aosd, "allow AOSD (XO shutdown) in system sleep; 0 = stop at CXSD");
+
 static void qmp_debugfs_create(struct qmp *qmp)
 {
 	const struct qmp_debugfs_entry *entry;
@@ -623,6 +659,10 @@ static int qmp_probe(struct platform_device *pdev)
 
 	qmp_debugfs_create(qmp);
 
+	qmp_aosd_inst = qmp;
+	if (!qmp_aosd)
+		qmp_aosd_send();
+
 	return 0;
 
 err_close_qmp:
@@ -637,6 +677,7 @@ static void qmp_remove(struct platform_device *pdev)
 {
 	struct qmp *qmp = platform_get_drvdata(pdev);
 
+	qmp_aosd_inst = NULL;
 	debugfs_remove_recursive(qmp->debugfs_root);
 
 	qmp_qdss_clk_remove(qmp);
