@@ -1337,6 +1337,18 @@ static void ufs_qcom_advertise_quirks(struct ufs_hba *hba)
 
 	if (drvdata && drvdata->quirks)
 		hba->quirks |= drvdata->quirks;
+
+	/*
+	 * This host uses UFSHCD_CAP_HIBERN8_WITH_CLK_GATING, i.e. ufshcd_gate_work()
+	 * issues a SW DME_HIBERNATE_ENTER to park the link before gating clocks.
+	 * Leaving HW auto-hibern8 enabled too makes the HW park the link first;
+	 * gate_work then issues a redundant SW hibern8-enter on the already-parked
+	 * link, which can time out waiting for power-mode-change completion.
+	 * The two mechanisms are mutually exclusive; keep the SW clk-gating
+	 * path and disable HW auto-hibern8.
+	 */
+	if (hba->caps & UFSHCD_CAP_HIBERN8_WITH_CLK_GATING)
+		hba->quirks |= UFSHCD_QUIRK_BROKEN_AUTO_HIBERN8;
 }
 
 static void ufs_qcom_set_phy_gear(struct ufs_qcom_host *host)
