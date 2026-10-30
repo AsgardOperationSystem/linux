@@ -324,10 +324,20 @@ int qcom_ice_resume(struct qcom_ice *ice)
 	err = clk_prepare_enable(ice->iface_clk);
 	if (err) {
 		dev_err(dev, "Failed to enable iface clock: %d\n", err);
-		return err;
+		goto disable_core_clk;
 	}
 	qcom_ice_hwkm_init(ice);
-	return qcom_ice_wait_bist_status(ice);
+	err = qcom_ice_wait_bist_status(ice);
+	if (err)
+		goto disable_iface_clk;
+
+	return 0;
+
+disable_iface_clk:
+	clk_disable_unprepare(ice->iface_clk);
+disable_core_clk:
+	clk_disable_unprepare(ice->core_clk);
+	return err;
 }
 EXPORT_SYMBOL_GPL(qcom_ice_resume);
 
