@@ -9,6 +9,7 @@
 #include <linux/irqdomain.h>
 #include <linux/mailbox_controller.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/spinlock.h>
 
@@ -331,9 +332,17 @@ static int qcom_ipcc_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_mbox;
 
+	/*
+	 * AYN Thor: keep the mailbox live across s2idle so pmic_glink still
+	 * delivers (and acks) USB-C attach notifications while asleep; a missed
+	 * attach leaves the charger unhandled until reboot. Delivery alone does
+	 * not resume the system: only ucsi_glink turns a connector change into a
+	 * wakeup, so periodic battmgr chatter stays a brief CPU-idle exit.
+	 */
 	ret = devm_request_irq(&pdev->dev, ipcc->irq, qcom_ipcc_irq_fn,
-			       IRQF_TRIGGER_HIGH |
-			       IRQF_NO_THREAD, name, ipcc);
+			       IRQF_TRIGGER_HIGH | IRQF_NO_THREAD |
+			       (of_machine_is_compatible("ayn,thor") ? IRQF_NO_SUSPEND : 0),
+			       name, ipcc);
 	if (ret < 0)
 		goto err_req_irq;
 

@@ -6,8 +6,11 @@
 #include <linux/auxiliary_bus.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/of.h>
 #include <linux/of_device.h>
+#include <linux/pm_wakeup.h>
 #include <linux/property.h>
+#include <linux/suspend.h>
 #include <linux/soc/qcom/pdr.h>
 #include <linux/usb/typec_mux.h>
 #include <linux/gpio/consumer.h>
@@ -342,7 +345,13 @@ static void pmic_glink_ucsi_callback(const void *data, size_t len, void *priv)
 		pmic_glink_ucsi_write_ack(ucsi, data, len);
 		break;
 	case UC_UCSI_USBC_NOTIFY_IND:
-		schedule_work(&ucsi->notify_work);
+		/*
+		 * Thor: a cable change while asleep resumes the system (wakeup source set up in probe). The
+		 * work sets the USB role (dwc3), so it waits on the freezable queue until devices are resumed:
+		 * touching them suspended resets the SoC (seen on unplug while asleep, 2026-10-10).
+		 */
+		pm_wakeup_dev_event(ucsi->dev, 0, pm_suspend_target_state != PM_SUSPEND_ON);
+		queue_work(system_freezable_wq, &ucsi->notify_work);
 		break;
 	}
 }
@@ -404,6 +413,9 @@ static int pmic_glink_ucsi_probe(struct auxiliary_device *adev,
 
 	ucsi->dev = dev;
 	dev_set_drvdata(dev, ucsi);
+
+	if (of_machine_is_compatible("ayn,thor"))
+		device_init_wakeup(dev, true);
 
 	INIT_WORK(&ucsi->notify_work, pmic_glink_ucsi_notify);
 	INIT_WORK(&ucsi->register_work, pmic_glink_ucsi_register);
