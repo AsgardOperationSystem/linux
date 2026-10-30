@@ -626,6 +626,38 @@ static void rsinput_remove(struct serdev_device *serdev) {
     regulator_disable(drv->vdd);
 }
 
+static int rsinput_suspend(struct device *dev)
+{
+    struct rsinput_driver *drv = dev_get_drvdata(dev);
+
+    /*
+     * The MCU streams gamepad reports continuously over the UART. If it keeps
+     * sending across the system-suspend teardown, the geni-serial RX interrupt
+     * storms while the port is being stopped, the primary handler returns
+     * IRQ_NONE, and the kernel's spurious-IRQ detector permanently disables the
+     * UART IRQ -- leaving the gamepad dead after resume until the IRQ is
+     * re-requested. Quiesce the MCU (drop its enable rail and hold it in reset,
+     * mirroring rsinput_remove) so the line goes silent before the UART
+     * suspends; rsinput_resume() re-powers and re-initialises it.
+     */
+    if (drv->enable_gpio)
+        gpiod_set_value_cansleep(drv->enable_gpio, 0);
+
+    if (drv->reset_gpio)
+        gpiod_set_value_cansleep(drv->reset_gpio, 0);
+
+    return 0;
+}
+
+static int rsinput_resume(struct device *dev)
+{
+    struct rsinput_driver *drv = dev_get_drvdata(dev);
+
+    return rsinput_init_commands(drv);
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(rsinput_pm_ops, rsinput_suspend, rsinput_resume);
+
 static const struct of_device_id rsinput_of_match[] = {
     { .compatible = "gamepad,rsinput" },
     { /* sentinel */ }
@@ -638,6 +670,7 @@ static struct serdev_device_driver rsinput_driver = {
     .driver = {
         .name = "rsinput",
         .of_match_table = rsinput_of_match,
+        .pm = pm_sleep_ptr(&rsinput_pm_ops),
     },
 };
 
