@@ -68,6 +68,8 @@ struct dpu_hw_intf_cmd_mode_cfg {
  *                     feed pixels to this interface
  * @setup_misr: enable/disable MISR
  * @collect_misr: read MISR signature
+ * @get_te_line_count: reads the tear check line counter, as lines since the
+ *                     panel's last TE
  * @enable_tearcheck:           Enables vsync generation and sets up init value of read
  *                              pointer and programs the tear check configuration
  * @disable_tearcheck:          Disables tearcheck block
@@ -99,6 +101,8 @@ struct dpu_hw_intf_ops {
 	int (*collect_misr)(struct dpu_hw_intf *intf, u32 *misr_value);
 
 	// Tearcheck on INTF since DPU 5.0.0
+
+	u32 (*get_te_line_count)(struct dpu_hw_intf *intf);
 
 	int (*enable_tearcheck)(struct dpu_hw_intf *intf, struct dpu_hw_tear_check *cfg);
 

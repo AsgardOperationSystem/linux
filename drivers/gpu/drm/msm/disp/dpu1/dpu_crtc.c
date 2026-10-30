@@ -303,6 +303,20 @@ static bool dpu_crtc_get_scanout_position(struct drm_crtc *crtc,
 
 	line = dpu_encoder_get_linecount(encoder);
 
+	if (etime)
+		*etime = ktime_get();
+
+	if (line < 0)
+		return false;
+
+	*hpos = 0;
+
+	/* command mode counts lines from the panel's TE, with no porches */
+	if (dpu_encoder_get_intf_mode(encoder) == INTF_MODE_CMD) {
+		*vpos = line;
+		return true;
+	}
+
 	if (line < vactive_start)
 		line -= vactive_start;
 	else if (line > vactive_end)
@@ -311,10 +325,6 @@ static bool dpu_crtc_get_scanout_position(struct drm_crtc *crtc,
 		line -= vactive_start;
 
 	*vpos = line;
-	*hpos = 0;
-
-	if (etime)
-		*etime = ktime_get();
 
 	return true;
 }

@@ -356,6 +356,24 @@ static u32 dpu_hw_intf_get_line_count(struct dpu_hw_intf *intf)
 	return DPU_REG_READ(c, INTF_LINE_COUNT);
 }
 
+static u32 dpu_hw_intf_get_te_line_count(struct dpu_hw_intf *intf)
+{
+	struct dpu_hw_blk_reg_map *c = &intf->hw;
+	u32 height, init, line;
+
+	init = DPU_REG_READ(c, INTF_TEAR_VSYNC_INIT_VAL) & 0xffff;
+	height = DPU_REG_READ(c, INTF_TEAR_SYNC_CONFIG_HEIGHT) & 0xffff;
+	line = DPU_REG_READ(c, INTF_TEAR_INT_COUNT_VAL) & 0xffff;
+
+	/* the counter restarts at init on every TE and wraps at height */
+	if (line < init)
+		line += height - init;
+	else
+		line -= init;
+
+	return line;
+}
+
 static void dpu_hw_intf_setup_misr(struct dpu_hw_intf *intf)
 {
 	dpu_hw_setup_misr(&intf->hw, INTF_MISR_CTRL, 0x1);
@@ -654,6 +672,7 @@ struct dpu_hw_intf *dpu_hw_intf_init(struct drm_device *dev,
 		c->ops.enable_tearcheck = dpu_hw_intf_enable_te;
 		c->ops.disable_tearcheck = dpu_hw_intf_disable_te;
 		c->ops.connect_external_te = dpu_hw_intf_connect_external_te;
+		c->ops.get_te_line_count = dpu_hw_intf_get_te_line_count;
 		if (mdss_rev->core_major_ver >= 8)
 			c->ops.vsync_sel = dpu_hw_intf_vsync_sel_v8;
 		else
