@@ -2265,6 +2265,15 @@ static int qcom_pcie_probe(struct platform_device *pdev)
 
 	pp->ops = &qcom_pcie_dw_ops;
 
+	/*
+	 * SM8550: the L2/L3-ready poll in dw_pcie_suspend_noirq() reads a
+	 * controller LTSSM register after the PME_Turn_Off broadcast, which
+	 * this SoC cannot service at that point; the read wedges suspend with
+	 * no resume. Skip the poll and use the fixed delay instead, as other
+	 * DWC platforms (e.g. i.MX6) do for the same limitation.
+	 */
+	pp->skip_l23_ready = true;
+
 	ret = qcom_pcie_parse_ports(pcie);
 	if (ret) {
 		if (ret != -ENODEV) {
