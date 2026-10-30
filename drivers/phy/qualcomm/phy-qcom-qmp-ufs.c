@@ -14,6 +14,7 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/phy/phy.h>
+#include <linux/phy/phy-qcom-qmp-ufs.h>
 #include <linux/platform_device.h>
 #include <linux/regulator/consumer.h>
 #include <linux/reset.h>
@@ -42,6 +43,9 @@
 
 #define NUM_OVERLAY				2
 
+/* QPHY LINECFG_DISABLE bit */
+#define RX_LINECFG_DISABLE			BIT(1)
+
 /* set of registers with offsets different per-PHY */
 enum qphy_reg_layout {
 	/* PCS registers */
@@ -49,6 +53,7 @@ enum qphy_reg_layout {
 	QPHY_START_CTRL,
 	QPHY_PCS_READY_STATUS,
 	QPHY_PCS_POWER_DOWN_CONTROL,
+	QPHY_LINECFG_DISABLE,
 	/* Keep last to ensure regs_layout arrays are properly initialized */
 	QPHY_LAYOUT_SIZE
 };
@@ -70,6 +75,7 @@ static const unsigned int ufsphy_v4_regs_layout[QPHY_LAYOUT_SIZE] = {
 	[QPHY_PCS_READY_STATUS]		= QPHY_V4_PCS_UFS_READY_STATUS,
 	[QPHY_SW_RESET]			= QPHY_V4_PCS_UFS_SW_RESET,
 	[QPHY_PCS_POWER_DOWN_CONTROL]	= QPHY_V4_PCS_UFS_POWER_DOWN_CONTROL,
+	[QPHY_LINECFG_DISABLE]		= QPHY_V4_PCS_UFS_LINECFG_DISABLE,
 };
 
 static const unsigned int ufsphy_v5_regs_layout[QPHY_LAYOUT_SIZE] = {
@@ -84,6 +90,7 @@ static const unsigned int ufsphy_v6_regs_layout[QPHY_LAYOUT_SIZE] = {
 	[QPHY_PCS_READY_STATUS]		= QPHY_V6_PCS_UFS_READY_STATUS,
 	[QPHY_SW_RESET]			= QPHY_V6_PCS_UFS_SW_RESET,
 	[QPHY_PCS_POWER_DOWN_CONTROL]	= QPHY_V6_PCS_UFS_POWER_DOWN_CONTROL,
+	[QPHY_LINECFG_DISABLE]		= QPHY_V6_PCS_UFS_LINECFG_DISABLE,
 };
 
 static const unsigned int ufsphy_v7_regs_layout[QPHY_LAYOUT_SIZE] = {
@@ -2057,6 +2064,39 @@ static void qmp_ufs_init_registers(struct qmp_ufs *qmp, const struct qmp_phy_cfg
 	if (qmp->mode == PHY_MODE_UFS_HS_B)
 		qmp_ufs_init_all(qmp, &cfg->tbls_hs_b);
 }
+
+int qcom_qmp_ufs_ctrl_rx_linecfg(struct phy *phy, bool enable)
+{
+	struct qmp_ufs *qmp;
+	const struct qmp_phy_cfg *cfg;
+	u32 offset;
+	u32 before;
+	u32 after;
+
+	if (!phy)
+		return -ENODEV;
+
+	qmp = phy_get_drvdata(phy);
+	if (!qmp || !qmp->pcs)
+		return -ENODEV;
+
+	cfg = qmp->cfg;
+	offset = cfg->regs[QPHY_LINECFG_DISABLE];
+	if (!offset)
+		return -EOPNOTSUPP;
+
+	before = readl(qmp->pcs + offset);
+	after = enable ? before & ~RX_LINECFG_DISABLE :
+			 before | RX_LINECFG_DISABLE;
+	writel(after, qmp->pcs + offset);
+	after = readl(qmp->pcs + offset);
+
+	dev_dbg(qmp->dev, "UFS PHY RX LineCfg %s: reg=0x%x -> 0x%x\n",
+		 enable ? "enabled" : "disabled", before, after);
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qcom_qmp_ufs_ctrl_rx_linecfg);
 
 static int qmp_ufs_power_on(struct phy *phy)
 {

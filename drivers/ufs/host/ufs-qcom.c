@@ -13,6 +13,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/phy/phy.h>
+#include <linux/phy/phy-qcom-qmp-ufs.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/reset-controller.h>
@@ -725,9 +726,15 @@ static int ufs_qcom_link_startup_notify(struct ufs_hba *hba,
 {
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 	int err = 0;
+	int linecfg_err;
 
 	switch (status) {
 	case PRE_CHANGE:
+		linecfg_err = qcom_qmp_ufs_ctrl_rx_linecfg(host->generic_phy, true);
+		if (linecfg_err && linecfg_err != -EOPNOTSUPP)
+			dev_warn(hba->dev, "failed to enable RX LineCfg: %d\n",
+				 linecfg_err);
+
 		if (ufs_qcom_cfg_timers(hba, false, ULONG_MAX)) {
 			dev_err(hba->dev, "%s: ufs_qcom_cfg_timers() failed\n",
 				__func__);
@@ -756,6 +763,10 @@ static int ufs_qcom_link_startup_notify(struct ufs_hba *hba,
 				      REG_UFS_DEBUG_SPARE_CFG);
 		break;
 	case POST_CHANGE:
+		linecfg_err = qcom_qmp_ufs_ctrl_rx_linecfg(host->generic_phy, false);
+		if (linecfg_err && linecfg_err != -EOPNOTSUPP)
+			dev_warn(hba->dev, "failed to disable RX LineCfg: %d\n",
+				 linecfg_err);
 		ufs_qcom_link_startup_post_change(hba);
 		break;
 	default:
