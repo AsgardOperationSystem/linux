@@ -333,6 +333,8 @@ struct ufs_qcom_host {
 	struct clk_bulk_data *clks;
 	u32 num_clks;
 	bool is_lane_clks_enabled;
+	/* setup_clocks(off) left the PHY powered (link parked in HIBERN8) */
+	bool phy_kept_on;
 
 	struct icc_path *icc_ddr;
 	struct icc_path *icc_cpu;

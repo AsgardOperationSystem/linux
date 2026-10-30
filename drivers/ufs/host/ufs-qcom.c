@@ -1521,7 +1521,9 @@ static int ufs_qcom_setup_clocks(struct ufs_hba *hba, bool on,
 				ufs_qcom_dev_ref_clk_ctrl(host, false);
 			}
 
-			if (!keep_phy) {
+			if (keep_phy) {
+				host->phy_kept_on = true;
+			} else {
 				err = phy_power_off(phy);
 				if (err) {
 					dev_err(hba->dev, "phy power off failed, ret=%d\n", err);
@@ -1532,7 +1534,13 @@ static int ufs_qcom_setup_clocks(struct ufs_hba *hba, bool on,
 		break;
 	case POST_CHANGE:
 		if (on) {
-			if (!keep_phy) {
+			/*
+			 * Power on only what the way down powered off: the link
+			 * state may have changed in between.
+			 */
+			if (host->phy_kept_on) {
+				host->phy_kept_on = false;
+			} else {
 				err = phy_power_on(phy);
 				if (err) {
 					dev_err(hba->dev, "phy power on failed, ret = %d\n", err);
