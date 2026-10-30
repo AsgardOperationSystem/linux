@@ -126,6 +126,12 @@ int ath12k_core_suspend(struct ath12k_base *ab)
 	struct ath12k *ar;
 	int ret, i;
 
+	/* A firmware reload from a resume whose wait expired, or from a crash
+	 * recovery, can still be running here. Powering the device down
+	 * halfway through it leaves state only a driver reload rebuilds.
+	 */
+	flush_work(&ab->restart_work);
+
 	ret = ath12k_core_continue_suspend_resume(ab);
 	if (ret <= 0)
 		return ret;
