@@ -466,7 +466,7 @@ int regulator_check_voltage(struct regulator_dev *rdev,
 /* return 0 if the state is valid */
 static int regulator_check_states(suspend_state_t state)
 {
-	return (state > PM_SUSPEND_MAX || state == PM_SUSPEND_TO_IDLE);
+	return (state > PM_SUSPEND_MAX);
 }
 
 /* Make sure we select a voltage that suits the needs of all
@@ -571,6 +571,12 @@ regulator_get_suspend_state(struct regulator_dev *rdev, suspend_state_t state)
 	switch (state) {
 	case PM_SUSPEND_STANDBY:
 		return &rdev->constraints->state_standby;
+	/*
+	 * SM8550 s2idle reaches the same RSC sleep/wake handoff as deep,
+	 * so apply the regulator-state-mem configuration there too (upstream
+	 * has no PM_SUSPEND_TO_IDLE devicetree binding).
+	 */
+	case PM_SUSPEND_TO_IDLE:
 	case PM_SUSPEND_MEM:
 		return &rdev->constraints->state_mem;
 	case PM_SUSPEND_MAX:
