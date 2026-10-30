@@ -1308,9 +1308,16 @@ static const struct regulator_bulk_data sm8475_ufsphy_vreg_l[] = {
 	{ .supply = "vdda-pll", .init_load_uA = 18340 },
 };
 
+/*
+ * vdda-qref powers the QREF block that buffers the reference clock from
+ * TCSR_UFS_CLKREF_EN into the PHY. Without a load of its own the LDO falls
+ * to LPM whenever its other users declare none (DSI PHY off with the screen
+ * off), and on a resume from system suspend the SerDes PLL then never locks.
+ */
 static const struct regulator_bulk_data sm8550_ufsphy_vreg_l[] = {
 	{ .supply = "vdda-phy", .init_load_uA = 188000 },
 	{ .supply = "vdda-pll", .init_load_uA = 18300 },
+	{ .supply = "vdda-qref", .init_load_uA = 30000 },
 };
 
 static const struct regulator_bulk_data sm8650_ufsphy_vreg_l[] = {
