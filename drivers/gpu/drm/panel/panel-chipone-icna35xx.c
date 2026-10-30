@@ -164,6 +164,17 @@ static int icna3520_init_sequence(struct panel_info *pinfo)
     mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0x9C, 0xA5, 0xA5);
     mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xFD, 0x5A, 0x5A);
 
+	/*
+	 * Frame rate (0x48: 0x00 = 120 Hz, 0x10 = 60 Hz) before sleep out, in the
+	 * order AYN's Android on-commands use. Sent after sleep out, 60 Hz came up
+	 * broken while 120 Hz (likely the reset default) was fine.
+	 */
+	dev_info(&pinfo->dsi->dev, "init at %d Hz\n", cur_vrefresh);
+	if (cur_vrefresh == 120)
+		mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0x48, 0x00);
+	else
+		mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0x48, 0x10);
+
 	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0x53, 0xE0);
     mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0x35, 0x00);
 
@@ -172,13 +183,11 @@ static int icna3520_init_sequence(struct panel_info *pinfo)
 	mipi_dsi_msleep(&dsi_ctx, 120);
 
 	if (cur_vrefresh == 120) {
-		mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0x48, 0x00);
 		mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0x9F, 0x00);
 		mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xB3, 
                 0x00, 0xD8, 0x00, 0x1C, 0x00, 0x4C);
 	}
 	else {
-		mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0x48, 0x10);
 		mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0x9F, 0x00);
 		mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xB3, 
                 0x00, 0xDB, 0x00, 0x1C, 0x00, 0x1C, 0x00, 0x00,
