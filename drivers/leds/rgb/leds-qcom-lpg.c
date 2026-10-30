@@ -162,6 +162,8 @@ struct lpg_led {
 	struct led_classdev cdev;
 	struct led_classdev_mc mcdev;
 
+	struct list_head node;
+
 	unsigned int num_channels;
 	struct lpg_channel *channels[] __counted_by(num_channels);
 };
@@ -192,6 +194,8 @@ struct lpg {
 	struct regmap *map;
 
 	struct mutex lock;
+
+	struct list_head leds;
 
 	struct pwm_chip *pwm;
 
@@ -1464,6 +1468,8 @@ static int lpg_add_led(struct lpg *lpg, struct device_node *np)
 		ret = devm_led_classdev_register_ext(lpg->dev, &led->cdev, &init_data);
 	if (ret)
 		dev_err_probe(lpg->dev, ret, "unable to register %s\n", cdev->name);
+	else
+		list_add(&led->node, &lpg->leds);
 
 	return ret;
 }
@@ -1594,6 +1600,37 @@ static int lpg_init_sdam(struct lpg *lpg)
 	return 0;
 }
 
+static struct led_classdev *lpg_led_cdev(struct lpg_led *led)
+{
+	return led->num_channels > 1 ? &led->mcdev.led_cdev : &led->cdev;
+}
+
+static int lpg_suspend_noirq(struct device *dev)
+{
+	struct lpg *lpg = dev_get_drvdata(dev);
+	struct lpg_led *led;
+
+	list_for_each_entry(led, &lpg->leds, node)
+		led_classdev_suspend(lpg_led_cdev(led));
+
+	return 0;
+}
+
+static int lpg_resume_noirq(struct device *dev)
+{
+	struct lpg *lpg = dev_get_drvdata(dev);
+	struct lpg_led *led;
+
+	list_for_each_entry(led, &lpg->leds, node)
+		led_classdev_resume(lpg_led_cdev(led));
+
+	return 0;
+}
+
+static const struct dev_pm_ops lpg_pm_ops = {
+	NOIRQ_SYSTEM_SLEEP_PM_OPS(lpg_suspend_noirq, lpg_resume_noirq)
+};
+
 static int lpg_probe(struct platform_device *pdev)
 {
 	const struct lpg_data *data;
@@ -1613,6 +1650,8 @@ static int lpg_probe(struct platform_device *pdev)
 	lpg->data = data;
 	lpg->dev = &pdev->dev;
 	mutex_init(&lpg->lock);
+	INIT_LIST_HEAD(&lpg->leds);
+	platform_set_drvdata(pdev, lpg);
 
 	lpg->map = dev_get_regmap(pdev->dev.parent, NULL);
 	if (!lpg->map)
@@ -1841,6 +1880,7 @@ static struct platform_driver lpg_driver = {
 	.probe = lpg_probe,
 	.driver = {
 		.name = "qcom-spmi-lpg",
+		.pm = pm_sleep_ptr(&lpg_pm_ops),
 		.of_match_table = lpg_of_table,
 	},
 };
