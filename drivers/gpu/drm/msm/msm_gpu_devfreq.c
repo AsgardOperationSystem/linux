@@ -93,6 +93,7 @@ static int msm_devfreq_get_dev_status(struct device *dev,
 	if (df->suspended) {
 		mutex_unlock(&df->lock);
 		status->busy_time = 0;
+		WRITE_ONCE(df->load, 0);
 		return 0;
 	}
 
@@ -108,6 +109,9 @@ static int msm_devfreq_get_dev_status(struct device *dev,
 		busy_time = ~0LU;
 
 	status->busy_time = busy_time;
+
+	WRITE_ONCE(df->load, status->total_time ?
+		   min_t(u64, div64_ul(100ULL * busy_time, status->total_time), 100) : 0);
 
 	return 0;
 }
@@ -251,6 +255,7 @@ void msm_devfreq_suspend(struct msm_gpu *gpu)
 
 	mutex_lock(&df->lock);
 	df->suspended = true;
+	WRITE_ONCE(df->load, 0);
 	mutex_unlock(&df->lock);
 
 	devfreq_suspend_device(df->devfreq);

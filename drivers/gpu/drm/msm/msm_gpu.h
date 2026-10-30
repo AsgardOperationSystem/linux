@@ -152,6 +152,8 @@ struct msm_gpu_devfreq {
 	ktime_t time;
 	/** @idle_time: Time of last transition to idle.  */
 	ktime_t idle_time;
+	/** @load: GPU busy percentage over the last sampling period. */
+	unsigned int load;
 	/**
 	 * @idle_work:
 	 * Used to delay clamping to idle freq on active->idle transition.

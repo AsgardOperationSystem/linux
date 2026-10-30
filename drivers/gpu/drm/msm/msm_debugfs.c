@@ -357,6 +357,21 @@ int msm_debugfs_late_init(struct drm_device *dev)
 	return ret;
 }
 
+/*
+ * GPU load in percent, as sampled by devfreq. Read by Valve's MangoHud
+ * (mangoapp) for the Steam performance overlay's GPU usage.
+ */
+static int perf_now_show(struct seq_file *m, void *arg)
+{
+	struct msm_drm_private *priv = m->private;
+	struct msm_gpu *gpu = priv->gpu;
+
+	seq_printf(m, "%u\n", gpu ? READ_ONCE(gpu->devfreq.load) : 0);
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(perf_now);
+
 static void msm_debugfs_gpu_init(struct drm_minor *minor)
 {
 	struct drm_device *dev = minor->dev;
@@ -374,6 +389,9 @@ static void msm_debugfs_gpu_init(struct drm_minor *minor)
 
 	debugfs_create_file("stall_reenable_time_us", 0400, minor->debugfs_root,
 		priv, &stall_reenable_time_fops);
+
+	debugfs_create_file("perf_now", 0444, minor->debugfs_root,
+		priv, &perf_now_fops);
 
 	gpu_devfreq = debugfs_create_dir("devfreq", minor->debugfs_root);
 
