@@ -334,8 +334,12 @@ static struct snd_soc_jack_pin qcom_headset_jack_pins[] = {
 		.mask = SND_JACK_MICROPHONE,
 	},
 	{
+		/*
+		 * Kettle: a plug MBHC reports as line out (its mic contact reads
+		 * open) is still played to through the headphone path
+		 */
 		.pin = "Headphone Jack",
-		.mask = SND_JACK_HEADPHONE,
+		.mask = SND_JACK_HEADPHONE | SND_JACK_LINEOUT,
 	},
 };
 
