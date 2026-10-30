@@ -396,6 +396,17 @@ static void qcom_pcie_set_slot_cap(struct dw_pcie *pci)
 	 * Attention Button Present in Slot Capabilities.
 	 */
 	val &= ~PCI_EXP_SLTCAP_ABP;
+
+	/*
+	 * Asgard: the slot is a soldered WCN7850, not hot-pluggable. Left
+	 * set, HPC makes the PCI core mark the Root Port is_pciehp, and
+	 * without native pciehp pci_bridge_d3_possible() refuses D3 for it.
+	 * The port then stays in D0 across system sleep, so
+	 * pci_host_common_d3cold_possible() fails and the link, controller
+	 * clocks, GDSC and PHY rails stay up. ponytail: unconditional, every
+	 * qcom PCIe on this kernel is soldered.
+	 */
+	val &= ~(PCI_EXP_SLTCAP_HPC | PCI_EXP_SLTCAP_HPS);
 	writel(val, pci->dbi_base + offset + PCI_EXP_SLTCAP);
 
 	dw_pcie_dbi_ro_wr_dis(pci);
