@@ -1286,6 +1286,12 @@ static int tsens_reinit(struct tsens_priv *priv)
 	return 0;
 }
 
+static bool tsens_uplow_wake_allowed(void)
+{
+	/* SM8550 resumes immediately from s2idle on the uplow threshold IRQ. */
+	return !of_machine_is_compatible("qcom,sm8550");
+}
+
 int tsens_suspend_common(struct tsens_priv *priv)
 {
 	if (!device_may_wakeup(priv->dev))
@@ -1294,7 +1300,8 @@ int tsens_suspend_common(struct tsens_priv *priv)
 	if (priv->feat->combo_int)
 		enable_irq_wake(priv->combined_irq);
 	else {
-		enable_irq_wake(priv->uplow_irq);
+		if (tsens_uplow_wake_allowed())
+			enable_irq_wake(priv->uplow_irq);
 		if (priv->feat->crit_int)
 			enable_irq_wake(priv->crit_irq);
 	}
@@ -1313,7 +1320,8 @@ int tsens_resume_common(struct tsens_priv *priv)
 	if (priv->feat->combo_int)
 		disable_irq_wake(priv->combined_irq);
 	else {
-		disable_irq_wake(priv->uplow_irq);
+		if (tsens_uplow_wake_allowed())
+			disable_irq_wake(priv->uplow_irq);
 		if (priv->feat->crit_int)
 			disable_irq_wake(priv->crit_irq);
 	}
