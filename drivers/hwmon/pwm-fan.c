@@ -847,10 +847,44 @@ static void pwm_fan_shutdown(struct platform_device *pdev)
 	pwm_fan_cleanup(ctx);
 }
 
+/*
+ * The 1 Hz RPM sampling timer wakes a CPU every second and a coasting fan can
+ * keep raising tach IRQs, so neither runs across system sleep.
+ */
+static void pwm_fan_quiesce_tachs(struct pwm_fan_ctx *ctx)
+{
+	int i;
+
+	timer_delete_sync(&ctx->rpm_timer);
+
+	for (i = 0; i < ctx->tach_count; i++)
+		if (ctx->tachs[i].irq > 0)
+			disable_irq(ctx->tachs[i].irq);
+}
+
+static void pwm_fan_rearm_tachs(struct pwm_fan_ctx *ctx)
+{
+	int i;
+
+	for (i = 0; i < ctx->tach_count; i++) {
+		if (ctx->tachs[i].irq > 0) {
+			atomic_set(&ctx->tachs[i].pulses, 0);
+			enable_irq(ctx->tachs[i].irq);
+		}
+	}
+
+	if (ctx->tach_count > 0) {
+		ctx->sample_start = ktime_get();
+		mod_timer(&ctx->rpm_timer, jiffies + HZ);
+	}
+}
+
 static int pwm_fan_suspend(struct device *dev)
 {
 	struct pwm_fan_ctx *ctx = dev_get_drvdata(dev);
 	int ret = 0;
+
+	pwm_fan_quiesce_tachs(ctx);
 
 	mutex_lock(&ctx->lock);
 	ctx->pwm_awake = ctx->pwm_value;
@@ -868,6 +902,10 @@ static int pwm_fan_suspend(struct device *dev)
 	}
 	mutex_unlock(&ctx->lock);
 
+	/* A failed suspend gets no resume call */
+	if (ret)
+		pwm_fan_rearm_tachs(ctx);
+
 	return ret;
 }
 
@@ -875,6 +913,8 @@ static int pwm_fan_resume(struct device *dev)
 {
 	struct pwm_fan_ctx *ctx = dev_get_drvdata(dev);
 	int ret;
+
+	pwm_fan_rearm_tachs(ctx);
 
 	mutex_lock(&ctx->lock);
 	ctx->suspended = false;
