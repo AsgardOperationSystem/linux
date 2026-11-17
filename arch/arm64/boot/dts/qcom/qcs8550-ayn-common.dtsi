@@ -960,6 +960,15 @@
 	};
 };
 
+/*
+ * No driver: CRYPTO_DEV_QCE depends on BROKEN since 7.3. Left enabled,
+ * the unbound node's interconnect vote holds back icc sync_state, so DDR
+ * keeps its boot-time votes and can't collapse in sleep.
+ */
+&crypto {
+	status = "disabled";
+};
+
 &gpi_dma1 {
 	status = "okay";
 };
