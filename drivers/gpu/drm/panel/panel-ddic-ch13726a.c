@@ -11,12 +11,16 @@
 #include <linux/of.h>
 #include <linux/regulator/consumer.h>
 
+#include <drm/drm_connector.h>
+#include <drm/drm_crtc.h>
 #include <drm/drm_mipi_dsi.h>
 #include <drm/drm_modes.h>
 #include <drm/drm_of.h>
 #include <drm/drm_panel.h>
 
 #include <video/mipi_display.h>
+
+#include "panel-ch13726a-gamma.h"
 
 struct ch13726a_panel {
 	struct drm_panel panel;
@@ -25,8 +29,33 @@ struct ch13726a_panel {
 	struct gpio_desc *reset_gpio;
 	const struct drm_display_mode *display_mode;
 	enum drm_panel_orientation orientation;
+	struct drm_connector *connector;
+	/* The panel's own gamma (F0 52), read once after a reset; [colour][tap] */
+	unsigned short gamma[3][CH13726A_GAMMA_TAPS];
+	bool gamma_read;
 	bool prepared;
 };
+
+/*
+ * The Thor runs the panel with its frame RAM bypassed (F0 50, B9 00), the only way to a real
+ * 120 Hz scanout, but the factory gamma is tuned for 60 Hz: at 120 Hz the picture comes out
+ * about 1.8x brighter with half the saturation. So at 120 Hz the driver writes the panel's own
+ * curve scaled by ch13726a_gamma120_ratio (DarkLucario's tuning), then by these: permille
+ * factors at taps 1, 17 and 33 for red, green and blue, and a master. Writable for calibration;
+ * a change applies at the panel's next power-up (a refresh switch or a wake).
+ */
+static int gamma120[9] = { 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000 };
+static int gamma120_count = 9;
+module_param_array(gamma120, int, &gamma120_count, 0644);
+MODULE_PARM_DESC(gamma120, "Thor 120 Hz gamma tuning: permille at taps 1,17,33 for R, G, B");
+
+static int gamma120_master = 1000;
+module_param(gamma120_master, int, 0644);
+MODULE_PARM_DESC(gamma120_master, "Thor 120 Hz gamma tuning: permille over all colours");
+
+static bool gamma120_enable = true;
+module_param(gamma120_enable, bool, 0644);
+MODULE_PARM_DESC(gamma120_enable, "Thor: correct the gamma at 120 Hz");
 
 static inline struct ch13726a_panel *to_ch13726a_panel(struct drm_panel *panel)
 {
@@ -43,6 +72,71 @@ static void ch13726a_reset(struct ch13726a_panel *ctx)
 	usleep_range(10000, 11000);
 }
 
+static const struct drm_display_mode thor_display_mode;
+
+/* The refresh rate the connector is being set to, or 60 before there's a state. */
+static int ch13726a_vrefresh(struct ch13726a_panel *ctx)
+{
+	struct drm_connector *connector = ctx->connector;
+
+	if (!connector || !connector->state || !connector->state->crtc)
+		return 60;
+	return drm_mode_vrefresh(&connector->state->crtc->state->mode);
+}
+
+/* Reads the gamma bank (F0 52 must be selected); keeps it only if every colour is sane. */
+static void ch13726a_read_gamma(struct ch13726a_panel *ctx)
+{
+	struct device *dev = &ctx->dsi->dev;
+	unsigned short taps[3][CH13726A_GAMMA_TAPS];
+	u8 buf[15];
+	int c, r, n, ret;
+
+	for (c = 0; c < 3; c++) {
+		n = 0;
+		for (r = 0; r < 3; r++) {
+			int len = ch13726a_gamma_reg_len[r];
+
+			ret = mipi_dsi_dcs_read(ctx->dsi, 0xb2 + 3 * c + r, buf, len);
+			if (ret != len) {
+				dev_warn(dev, "gamma: reading %#x gave %d\n", 0xb2 + 3 * c + r, ret);
+				return;
+			}
+			n += ch13726a_gamma_unpack(buf, len, &taps[c][n]);
+		}
+		if (n != CH13726A_GAMMA_TAPS || !ch13726a_gamma_valid(taps[c])) {
+			dev_warn(dev, "gamma: colour %d readback unusable (%*ph)\n", c, 15, buf);
+			return;
+		}
+	}
+	memcpy(ctx->gamma, taps, sizeof(taps));
+	ctx->gamma_read = true;
+	dev_info(dev, "gamma: panel curve R %u..%u..%u G %u..%u..%u B %u..%u..%u\n",
+		 taps[0][1], taps[0][17], taps[0][33], taps[1][1], taps[1][17], taps[1][33],
+		 taps[2][1], taps[2][17], taps[2][33]);
+}
+
+/* Writes the scaled curve for 120 Hz (F0 52 must be selected). */
+static void ch13726a_write_gamma120(struct ch13726a_panel *ctx,
+				    struct mipi_dsi_multi_context *dsi_ctx)
+{
+	unsigned short out[CH13726A_GAMMA_TAPS];
+	u8 buf[1 + 15];
+	int c, r, first;
+
+	for (c = 0; c < 3; c++) {
+		ch13726a_gamma_scale(ctx->gamma[c], c, &gamma120[3 * c], gamma120_master, out);
+		first = 0;
+		for (r = 0; r < 3; r++) {
+			buf[0] = 0xb2 + 3 * c + r;
+			ch13726a_gamma_pack(&out[first], ch13726a_gamma_reg_taps[r], &buf[1]);
+			mipi_dsi_dcs_write_buffer_multi(dsi_ctx, buf, 1 + ch13726a_gamma_reg_len[r]);
+			first += ch13726a_gamma_reg_taps[r];
+		}
+	}
+	dev_info(&ctx->dsi->dev, "gamma: 120 Hz curve written (master %d)\n", gamma120_master);
+}
+
 static int ch13726a_on(struct ch13726a_panel *ctx)
 {
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
@@ -51,7 +145,22 @@ static int ch13726a_on(struct ch13726a_panel *ctx)
 
 	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xf0, 0x50);
 	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb9, 0x00);
-	
+
+	if (ctx->display_mode == &thor_display_mode && !dsi_ctx.accum_err) {
+		bool at120 = ch13726a_vrefresh(ctx) == 120;
+
+		if (!ctx->gamma_read || (at120 && gamma120_enable)) {
+			mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xf0, 0x52);
+			/* Read before any write: after the reset the bank holds the factory curve. */
+			if (!ctx->gamma_read && !dsi_ctx.accum_err)
+				ch13726a_read_gamma(ctx);
+			if (at120 && gamma120_enable && ctx->gamma_read)
+				ch13726a_write_gamma120(ctx, &dsi_ctx);
+			/* Back to the page the rest of the sequence has always run on */
+			mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xf0, 0x50);
+		}
+	}
+
 	mipi_dsi_dcs_exit_sleep_mode_multi(&dsi_ctx);
 	/* DCS: 120 ms after sleep-out before display-on (Android's on-command waits 0x78 ms too). */
 	mipi_dsi_msleep(&dsi_ctx, 120);
@@ -184,8 +293,8 @@ static const struct drm_display_mode thor_display_mode = {
 
 /*
  * The same timings at 120 Hz: Android lists dfps 120/60 for this panel, and its 1011 Mbps
- * dyn-clk is exactly this mode's lane rate (505 Mbps is the 60 Hz one). Video mode, so the
- * panel needs no command to switch. Offered as a second mode; 60 Hz stays preferred.
+ * dyn-clk is exactly this mode's lane rate (505 Mbps is the 60 Hz one). Video mode: the switch
+ * itself needs no command, but the gamma does (gamma120 above). 60 Hz stays preferred.
  */
 static const struct drm_display_mode thor_display_mode_120 = {
 	.clock = (1080 + 12 + 4 + 12) * (1240 + 12 + 4 + 12) * 120 / 1000,
@@ -206,6 +315,8 @@ static int ch13726a_get_modes(struct drm_panel *panel,
 {
 	struct ch13726a_panel *ctx = to_ch13726a_panel(panel);
 	struct drm_display_mode *mode;
+
+	ctx->connector = connector;
 
 	mode = drm_mode_duplicate(connector->dev, ctx->display_mode);
 	if (!mode)
