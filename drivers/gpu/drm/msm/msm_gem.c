@@ -22,6 +22,7 @@
 #include "msm_gem.h"
 #include "msm_gpu.h"
 #include "msm_kms.h"
+#include "msm_gem_import_coherent.h"
 
 static void update_device_mem(struct msm_drm_private *priv, ssize_t size)
 {
@@ -1497,7 +1498,13 @@ struct drm_gem_object *msm_gem_import(struct drm_device *dev,
 
 	size = PAGE_ALIGN(dmabuf->size);
 
-	ret = msm_gem_new_impl(dev, MSM_BO_WC, &obj);
+	/* A udmabuf the CPU keeps using: cached-coherent where the GPU can (see the header) */
+	{
+		struct msm_drm_private *priv = dev->dev_private;
+
+		ret = msm_gem_new_impl(dev, msm_gem_import_coherent(priv->has_cached_coherent, dmabuf->exp_name) ?
+				       MSM_BO_CACHED_COHERENT : MSM_BO_WC, &obj);
+	}
 	if (ret)
 		return ERR_PTR(ret);
 
