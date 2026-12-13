@@ -94,13 +94,17 @@ static inline long long ch13726a_gamma_ease(long long num, long long den)
 	return (u * u / 65536) * (3 * 65536 - 2 * u) / 65536;
 }
 
+/* Per-tap factors are clamped to this (permille): far past any useful value, and keeps the maths in 64 bits. */
+#define CH13726A_GAMMA_TAP_MAX	4000
+
 /*
  * The 120 Hz curve of one colour (0 red, 1 green, 2 blue) from the panel's own curve: the ratio
  * table, times tune[] (three permille factors at taps 1, 17 and 33, blended between), times
- * master (permille). Tap 0 stays 0; the result never falls and never passes 1023.
+ * master (permille), times taps[i] (a permille factor per tap; NULL = all 1000). Tap 0 stays 0;
+ * the result never falls and never passes 1023.
  */
 static inline void ch13726a_gamma_scale(const unsigned short *in, int colour, const int *tune,
-					int master, unsigned short *out)
+					int master, const int *taps, unsigned short *out)
 {
 	int i, seg = 0;
 
@@ -115,6 +119,11 @@ static inline void ch13726a_gamma_scale(const unsigned short *in, int colour, co
 			ch13726a_gamma_ease(i - ch13726a_gamma_anchor[seg],
 					    ch13726a_gamma_anchor[seg + 1] - ch13726a_gamma_anchor[seg]);
 		v = (long long)in[i] * ch13726a_gamma120_ratio[colour][i] * f / 1000 * master / 1000;
+		if (taps) {
+			int t = taps[i] < 0 ? 0 : taps[i] > CH13726A_GAMMA_TAP_MAX ? CH13726A_GAMMA_TAP_MAX : taps[i];
+
+			v = v * t / 1000;
+		}
 		v = (v + (10000LL << 15)) / (10000LL << 16);
 		if (v > CH13726A_GAMMA_MAX)
 			v = CH13726A_GAMMA_MAX;

@@ -53,6 +53,12 @@ static int gamma120_master = 1000;
 module_param(gamma120_master, int, 0644);
 MODULE_PARM_DESC(gamma120_master, "Thor 120 Hz gamma tuning: permille over all colours");
 
+/* Per-tap factors for calibrating with a colorimeter: 34 red, 34 green, 34 blue, permille, on top of the above. */
+static int gamma120_taps[3 * CH13726A_GAMMA_TAPS] = { [0 ... 3 * CH13726A_GAMMA_TAPS - 1] = 1000 };
+static int gamma120_taps_count = 3 * CH13726A_GAMMA_TAPS;
+module_param_array(gamma120_taps, int, &gamma120_taps_count, 0644);
+MODULE_PARM_DESC(gamma120_taps, "Thor 120 Hz gamma tuning: permille per tap, 34 for R, then G, then B");
+
 static bool gamma120_enable = true;
 module_param(gamma120_enable, bool, 0644);
 MODULE_PARM_DESC(gamma120_enable, "Thor: correct the gamma at 120 Hz");
@@ -125,7 +131,8 @@ static void ch13726a_write_gamma120(struct ch13726a_panel *ctx,
 	int c, r, first;
 
 	for (c = 0; c < 3; c++) {
-		ch13726a_gamma_scale(ctx->gamma[c], c, &gamma120[3 * c], gamma120_master, out);
+		ch13726a_gamma_scale(ctx->gamma[c], c, &gamma120[3 * c], gamma120_master,
+				     &gamma120_taps[CH13726A_GAMMA_TAPS * c], out);
 		first = 0;
 		for (r = 0; r < 3; r++) {
 			buf[0] = 0xb2 + 3 * c + r;
