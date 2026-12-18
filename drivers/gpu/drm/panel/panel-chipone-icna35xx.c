@@ -196,10 +196,16 @@ static int icna3520_init_sequence(struct panel_info *pinfo)
                 0x00, 0xD8, 0x00, 0x1C, 0x00, 0x4C);
 	}
 	else {
+		/*
+		 * The last value is the panel's 60 Hz vertical porch. AYN's Android
+		 * V1.0.0.492 (2026-12-11) sends 0x07D4 here instead of 0x07D6
+		 * (qcom,quec-refresh-60hz in its dtbo, which its msm_drm writes over
+		 * this field), in the update whose changelog fixes top-screen flicker.
+		 */
 		mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0x9F, 0x00);
-		mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xB3, 
+		mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xB3,
                 0x00, 0xDB, 0x00, 0x1C, 0x00, 0x1C, 0x00, 0x00,
-				0xDB, 0x00, 0x1C, 0x07, 0xD6, 0x00);
+				0xDB, 0x00, 0x1C, 0x07, 0xD4, 0x00);
 	}
 
 	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0x9F, 0x01);
